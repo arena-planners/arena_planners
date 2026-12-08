@@ -24,14 +24,18 @@ struct InteractionGroup
   std::vector<size_t> members;
 };
 
-double yawOf(const geometry_msgs::msg::Quaternion & q)
+double yawOf(const arena_people_msgs::msg::PedestrianFrame & peds, size_t idx)
 {
-  return std::atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z));
+  const double x = peds.orientation[4 * idx];
+  const double y = peds.orientation[4 * idx + 1];
+  const double z = peds.orientation[4 * idx + 2];
+  const double w = peds.orientation[4 * idx + 3];
+  return std::atan2(2.0 * (w * z + x * y), 1.0 - 2.0 * (y * y + z * z));
 }
 
-double speedOf(const arena_people_msgs::msg::Pedestrian & ped)
+double speedOf(const arena_people_msgs::msg::PedestrianFrame & peds, size_t idx)
 {
-  return std::hypot(ped.twist.linear.x, ped.twist.linear.y);
+  return std::hypot(peds.linear[3 * idx], peds.linear[3 * idx + 1]);
 }
 
 /// Box around a body's span grown by reach.
@@ -42,19 +46,20 @@ Box bodyBox(const AnisotropicBody & body, double reach)
   return segmentBox(body.fx, body.fy, bx, by, reach);
 }
 
-std::vector<InteractionGroup> interactionGroups(const arena_people_msgs::msg::Pedestrians & peds)
+std::vector<InteractionGroup> interactionGroups(
+  const arena_people_msgs::msg::PedestrianFrame & peds)
 {
   std::vector<int32_t> ids;
   std::vector<InteractionGroup> groups;
-  for (size_t idx = 0; idx < peds.pedestrians.size(); ++idx) {
-    const auto & ped = peds.pedestrians[idx];
-    if (ped.interaction_id < 0) {
+  for (size_t idx = 0; idx < peds.id.size(); ++idx) {
+    const int32_t interaction_id = peds.interaction_id[idx];
+    if (interaction_id < 0) {
       continue;
     }
-    const auto it = std::find(ids.begin(), ids.end(), ped.interaction_id);
+    const auto it = std::find(ids.begin(), ids.end(), interaction_id);
     if (it == ids.end()) {
-      ids.push_back(ped.interaction_id);
-      groups.push_back({ped.interaction_id, ped.interaction_type, {idx}});
+      ids.push_back(interaction_id);
+      groups.push_back({interaction_id, peds.interaction_type[idx], {idx}});
     } else {
       groups[std::distance(ids.begin(), it)].members.push_back(idx);
     }
@@ -161,7 +166,7 @@ void SocialCostLayer::onInitialize()
 
   auto sub_opt = rclcpp::SubscriptionOptions();
   sub_opt.callback_group = callback_group_;
-  peds_sub_ = node->create_subscription<arena_people_msgs::msg::Pedestrians>(
+  peds_sub_ = node->create_subscription<arena_people_msgs::msg::PedestrianFrame>(
     peds_topic_, rclcpp::SensorDataQoS(),
     std::bind(&SocialCostLayer::pedestriansCallback, this, std::placeholders::_1), sub_opt);
 
@@ -211,15 +216,15 @@ double SocialCostLayer::personalSpaceAmplitude(uint8_t animation_state) const
   }
 }
 
-bool SocialCostLayer::isAnisotropic(const arena_people_msgs::msg::Pedestrian & ped)
+bool SocialCostLayer::isAnisotropic(const std::string & agent_type)
 {
-  const std::string & cls = classes_.interactionClass(ped.agent_type);
-  if (classes_.unresolved(ped.agent_type) && warned_types_.insert(ped.agent_type).second) {
+  const std::string & cls = classes_.interactionClass(agent_type);
+  if (classes_.unresolved(agent_type) && warned_types_.insert(agent_type).second) {
     if (auto node = node_.lock()) {
       RCLCPP_WARN(
         node->get_logger(),
           "SocialCostLayer '%s': cannot read agent type '%s' (or a type it extends), "
-        "treating it as a plain pedestrian", name_.c_str(), ped.agent_type.c_str());
+        "treating it as a plain pedestrian", name_.c_str(), agent_type.c_str());
     }
   }
   return !cls.empty() &&
@@ -228,15 +233,15 @@ bool SocialCostLayer::isAnisotropic(const arena_people_msgs::msg::Pedestrian & p
 }
 
 std::vector<AnisotropicBody> SocialCostLayer::anisotropicBodies(
-  const arena_people_msgs::msg::Pedestrians & peds, std::vector<bool> & covered,
+  const arena_people_msgs::msg::PedestrianFrame & peds, std::vector<bool> & covered,
   std::vector<int32_t> & pushes)
 {
-  const auto & list = peds.pedestrians;
-  std::vector<bool> chair(list.size(), false);
-  for (size_t idx = 0; idx < list.size(); ++idx) {
-    chair[idx] = isAnisotropic(list[idx]);
+  const size_t count = peds.id.size();
+  std::vector<bool> chair(count, false);
+  for (size_t idx = 0; idx < count; ++idx) {
+    chair[idx] = isAnisotropic(peds.agent_type[idx]);
   }
-  covered.assign(list.size(), false);
+  covered.assign(count, false);
   pushes.clear();
   std::vector<AnisotropicBody> bodies;
 
@@ -249,22 +254,21 @@ std::vector<AnisotropicBody> SocialCostLayer::anisotropicBodies(
     }
     const size_t rider = chair[group.members[0]] ? group.members[0] : group.members[1];
     const size_t pusher = rider == group.members[0] ? group.members[1] : group.members[0];
-    const auto & r = list[rider].pose;
-    const auto & p = list[pusher].pose.position;
-    const double yaw = yawOf(r.orientation);
-    const double behind = -((p.x - r.position.x) * std::cos(yaw) + (p.y - r.position.y) *
-      std::sin(yaw));
-    bodies.push_back({r.position.x, r.position.y, yaw, std::max(behind, 0.0),
-        speedOf(list[rider])});
+    const double rx = peds.position[3 * rider];
+    const double ry = peds.position[3 * rider + 1];
+    const double px = peds.position[3 * pusher];
+    const double py = peds.position[3 * pusher + 1];
+    const double yaw = yawOf(peds, rider);
+    const double behind = -((px - rx) * std::cos(yaw) + (py - ry) * std::sin(yaw));
+    bodies.push_back({rx, ry, yaw, std::max(behind, 0.0), speedOf(peds, rider)});
     covered[rider] = true;
     covered[pusher] = true;
     pushes.push_back(group.interaction_id);
   }
-  for (size_t idx = 0; idx < list.size(); ++idx) {
+  for (size_t idx = 0; idx < count; ++idx) {
     if (chair[idx] && !covered[idx]) {
-      const auto & pose = list[idx].pose;
-      bodies.push_back({pose.position.x, pose.position.y, yawOf(pose.orientation), 0.0,
-          speedOf(list[idx])});
+      bodies.push_back({peds.position[3 * idx], peds.position[3 * idx + 1], yawOf(peds, idx), 0.0,
+          speedOf(peds, idx)});
       covered[idx] = true;
     }
   }
@@ -277,7 +281,8 @@ unsigned char SocialCostLayer::toCellCost(double normalized_cost) const
   return static_cast<unsigned char>(scaled * max_cost_value_);
 }
 
-void SocialCostLayer::pedestriansCallback(const arena_people_msgs::msg::Pedestrians::SharedPtr msg)
+void SocialCostLayer::pedestriansCallback(
+  const arena_people_msgs::msg::PedestrianFrame::SharedPtr msg)
 {
   std::lock_guard<std::mutex> lock(peds_mutex_);
   latest_peds_ = msg;
@@ -288,16 +293,16 @@ void SocialCostLayer::pedestriansCallback(const arena_people_msgs::msg::Pedestri
     logged_first_message_ = true;
     if (auto node = node_.lock()) {
       RCLCPP_INFO(
-        node->get_logger(), "SocialCostLayer '%s': first Pedestrians message received (%zu "
-        "pedestrian(s)) on '%s'", name_.c_str(), msg->pedestrians.size(),
+        node->get_logger(), "SocialCostLayer '%s': first PedestrianFrame message received (%zu "
+        "pedestrian(s)) on '%s'", name_.c_str(), msg->id.size(),
         peds_sub_->get_topic_name());
     }
   }
 }
 
-arena_people_msgs::msg::Pedestrians::SharedPtr SocialCostLayer::currentPedestrians()
+arena_people_msgs::msg::PedestrianFrame::SharedPtr SocialCostLayer::currentPedestrians()
 {
-  arena_people_msgs::msg::Pedestrians::SharedPtr peds;
+  arena_people_msgs::msg::PedestrianFrame::SharedPtr peds;
   rclcpp::Time arrival;
   {
     std::lock_guard<std::mutex> lock(peds_mutex_);
@@ -335,12 +340,13 @@ void SocialCostLayer::updateBounds(
     for (const auto & body : anisotropicBodies(*peds, covered, pushes)) {
       box = unionBox(box, bodyBox(body, anisotropicReach(anisotropic_params_, body.speed)));
     }
-    for (size_t idx = 0; idx < peds->pedestrians.size(); ++idx) {
+    for (size_t idx = 0; idx < peds->id.size(); ++idx) {
       if (covered[idx]) {
         continue;
       }
-      const auto & p = peds->pedestrians[idx].pose.position;
-      box = unionBox(box, segmentBox(p.x, p.y, p.x, p.y, reach_));
+      const double px = peds->position[3 * idx];
+      const double py = peds->position[3 * idx + 1];
+      box = unionBox(box, segmentBox(px, py, px, py, reach_));
     }
     for (const auto & group : interactionGroups(*peds)) {
       if (interactionWeight(group.interaction_type) <= 0.0 ||
@@ -350,9 +356,12 @@ void SocialCostLayer::updateBounds(
       }
       for (size_t a = 0; a < group.members.size(); ++a) {
         for (size_t b = a + 1; b < group.members.size(); ++b) {
-          const auto & pa = peds->pedestrians[group.members[a]].pose.position;
-          const auto & pb = peds->pedestrians[group.members[b]].pose.position;
-          box = unionBox(box, segmentBox(pa.x, pa.y, pb.x, pb.y, group_extra_radius_));
+          const size_t ia = group.members[a];
+          const size_t ib = group.members[b];
+          box = unionBox(
+            box, segmentBox(
+              peds->position[3 * ia], peds->position[3 * ia + 1],
+              peds->position[3 * ib], peds->position[3 * ib + 1], group_extra_radius_));
         }
       }
     }
@@ -374,7 +383,7 @@ void SocialCostLayer::updateCosts(
   }
 
   const auto peds = currentPedestrians();
-  if (!peds || peds->pedestrians.empty()) {
+  if (!peds || peds->id.empty()) {
     return;
   }
 
@@ -414,14 +423,15 @@ void SocialCostLayer::updateCosts(
     }
   }
 
-  for (size_t idx = 0; idx < peds->pedestrians.size(); ++idx) {
+  for (size_t idx = 0; idx < peds->id.size(); ++idx) {
     if (covered[idx]) {
       continue;
     }
-    const auto & ped = peds->pedestrians[idx];
-    const auto & p = ped.pose.position;
+    const double px = peds->position[3 * idx];
+    const double py = peds->position[3 * idx + 1];
+    const uint8_t animation_state = peds->animation_state[idx];
     const CellWindow w = cellWindow(
-      master_grid, segmentBox(p.x, p.y, p.x, p.y, reach_), min_i, min_j, max_i, max_j);
+      master_grid, segmentBox(px, py, px, py, reach_), min_i, min_j, max_i, max_j);
 
     const double clip_r2 = personal_space_radius_ * personal_space_radius_;
 
@@ -429,15 +439,15 @@ void SocialCostLayer::updateCosts(
       for (int i = w.i0; i < w.i1; ++i) {
         double wx, wy;
         master_grid.mapToWorld(i, j, wx, wy);
-        const double dx = wx - p.x;
-        const double dy = wy - p.y;
+        const double dx = wx - px;
+        const double dy = wy - py;
         if (dx * dx + dy * dy > clip_r2) {
           continue;
         }
         raise(
           i, j, personalSpaceCost(
-            dx, dy, personalSpaceSigma(ped.animation_state),
-            personalSpaceAmplitude(ped.animation_state), personal_space_params_.shape));
+            dx, dy, personalSpaceSigma(animation_state),
+            personalSpaceAmplitude(animation_state), personal_space_params_.shape));
       }
     }
   }
@@ -452,10 +462,12 @@ void SocialCostLayer::updateCosts(
     const auto & members = group.members;
     for (size_t a = 0; a < members.size(); ++a) {
       for (size_t b = a + 1; b < members.size(); ++b) {
-        const auto & pa = peds->pedestrians[members[a]].pose.position;
-        const auto & pb = peds->pedestrians[members[b]].pose.position;
+        const double ax = peds->position[3 * members[a]];
+        const double ay = peds->position[3 * members[a] + 1];
+        const double bx = peds->position[3 * members[b]];
+        const double by = peds->position[3 * members[b] + 1];
         const CellWindow w = cellWindow(
-          master_grid, segmentBox(pa.x, pa.y, pb.x, pb.y, group_extra_radius_),
+          master_grid, segmentBox(ax, ay, bx, by, group_extra_radius_),
           min_i, min_j, max_i, max_j);
 
         const double clip_r2 = group_extra_radius_ * group_extra_radius_;
@@ -464,11 +476,11 @@ void SocialCostLayer::updateCosts(
           for (int i = w.i0; i < w.i1; ++i) {
             double wx, wy;
             master_grid.mapToWorld(i, j, wx, wy);
-            if (pointToSegmentDistSq(wx, wy, pa.x, pa.y, pb.x, pb.y) > clip_r2) {
+            if (pointToSegmentDistSq(wx, wy, ax, ay, bx, by) > clip_r2) {
               continue;
             }
             raise(i, j,
-                groupBetweenCost(wx, wy, pa.x, pa.y, pb.x, pb.y, weight, group_sigma_,
+                groupBetweenCost(wx, wy, ax, ay, bx, by, weight, group_sigma_,
                 falloff_shape_));
           }
         }
