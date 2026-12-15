@@ -1,4 +1,4 @@
-"""Perception node: person detections (lidar frame) -> tracked arena_people_msgs/Pedestrians on perceived_peds (map)."""
+"""Perception node: person detections (sensor frame) -> tracked PedestrianFrame on perceived_peds (map frame)."""
 
 from __future__ import annotations
 
@@ -7,15 +7,19 @@ import rclpy
 import rclpy.duration
 import rclpy.time
 import tf2_ros
-from arena_people_msgs.msg import Pedestrian, Pedestrians
+from arena_people_msgs.msg import PedestrianFrame
 from arena_rclpy_mixins.params import Param, ParamGroup
 from arena_rclpy_mixins.spin import spin_node
 from geometry_msgs.msg import PointStamped, TransformStamped
 from rclpy.node import Node
+from std_msgs.msg import ColorRGBA
 from tf2_geometry_msgs import do_transform_point
 from vision_msgs.msg import Detection3DArray
+from visualization_msgs.msg import Marker, MarkerArray
 
 from arena_planners.people_tracker import PeopleTracker, TrackedPerson
+
+PERSON_HEIGHT = 1.8  # m, height of the rviz cylinder drawn for each perceived person
 
 
 class PerceptionParams(ParamGroup):
@@ -43,25 +47,78 @@ def detections_to_map_points(
     return np.array(points, dtype=float).reshape(-1, 2), np.array(scores, dtype=float)
 
 
-def people_to_pedestrians(
+def people_to_frame(
     people: list[TrackedPerson], detections: Detection3DArray, frame_id: str, radius: float
-) -> Pedestrians:
-    out = Pedestrians()
+) -> PedestrianFrame:
+    """The tracked people as one PedestrianFrame, with neutral values in the fields a detector cannot know."""
+    n = len(people)
+    out = PedestrianFrame()
     out.header.stamp = detections.header.stamp  # the sensor's time, so latency can be measured
     out.header.frame_id = frame_id
-    pedestrians: list[Pedestrian] = []
+    position = []
+    linear = []
     for person in people:
-        pedestrian = Pedestrian()
-        pedestrian.id = person.id
-        pedestrian.name = f"track_{person.id}"
-        pedestrian.pose.position.x = person.x
-        pedestrian.pose.position.y = person.y
-        pedestrian.pose.orientation.w = 1.0
-        pedestrian.twist.linear.x = person.vx
-        pedestrian.twist.linear.y = person.vy
-        pedestrian.radius = radius
-        pedestrians.append(pedestrian)
-    out.pedestrians = pedestrians
+        position.extend([person.x, person.y, 0.0])
+        linear.extend([person.vx, person.vy, 0.0])
+    out.id = [person.id for person in people]
+    out.name = [f"track_{person.id}" for person in people]
+    out.agent_type = [""] * n
+    out.model_uri = [""] * n
+    out.position = position
+    out.orientation = [0.0, 0.0, 0.0, 1.0] * n
+    out.linear = linear
+    out.angular = [0.0] * (3 * n)
+    out.animation_state = [0] * n
+    out.gait_phase = [0.0] * n
+    out.gait_cadence = [0.0] * n
+    out.radius = [radius] * n
+    out.interaction_id = [-1] * n  # -1 = none
+    out.interaction_type = [0] * n
+    out.body_root_offset = [0.0] * (3 * n)
+    out.driven_offset = [0] * (n + 1)
+    out.device_kind = [""] * n
+    out.device_offset = [0] * (n + 1)
+    return out
+
+
+def frame_to_markers(frame: PedestrianFrame) -> MarkerArray:
+    """rviz markers of the perceived pedestrians: an orange see-through cylinder and the track id per person."""
+    clear = Marker()
+    clear.action = Marker.DELETEALL  # removes the people of the previous message
+    markers = [clear]
+    for i in range(len(frame.id)):
+        x = frame.position[3 * i]
+        y = frame.position[3 * i + 1]
+        body = Marker()
+        body.header = frame.header
+        body.ns = "perceived"
+        body.id = int(frame.id[i])
+        body.type = Marker.CYLINDER
+        body.pose.position.x = x
+        body.pose.position.y = y
+        body.pose.position.z = PERSON_HEIGHT / 2
+        body.pose.orientation.w = 1.0
+        body.scale.x = 2 * frame.radius[i]
+        body.scale.y = 2 * frame.radius[i]
+        body.scale.z = PERSON_HEIGHT
+        body.color = ColorRGBA(r=1.0, g=0.45, b=0.1, a=0.5)  # see-through, so the simulated person shows inside
+        markers.append(body)
+
+        label = Marker()
+        label.header = frame.header
+        label.ns = "perceived_id"
+        label.id = int(frame.id[i])
+        label.type = Marker.TEXT_VIEW_FACING
+        label.text = str(frame.id[i])
+        label.pose.position.x = x
+        label.pose.position.y = y
+        label.pose.position.z = PERSON_HEIGHT + 0.3
+        label.pose.orientation.w = 1.0
+        label.scale.z = 0.4  # text height in m
+        label.color = ColorRGBA(r=1.0, g=0.45, b=0.1, a=1.0)
+        markers.append(label)
+    out = MarkerArray()
+    out.markers = markers
     return out
 
 
@@ -74,7 +131,8 @@ class PerceptionNode(Node):
         self.tracker = PeopleTracker()
         self.tf_buffer = tf2_ros.Buffer()
         self.tf_listener = tf2_ros.TransformListener(self.tf_buffer, self)
-        self.publisher = self.create_publisher(Pedestrians, params.OUTPUT_TOPIC.value, 10)
+        self.publisher = self.create_publisher(PedestrianFrame, params.OUTPUT_TOPIC.value, 10)
+        self.marker_publisher = self.create_publisher(MarkerArray, params.OUTPUT_TOPIC.value + "/markers", 10)
         self.create_subscription(Detection3DArray, params.DETECTIONS_TOPIC.value, self.on_detections, 10)
 
     def on_detections(self, detections: Detection3DArray) -> None:
@@ -90,7 +148,9 @@ class PerceptionNode(Node):
             return
         points, scores = detections_to_map_points(detections, transform)
         people = self.tracker.update(points, scores)
-        self.publisher.publish(people_to_pedestrians(people, detections, transform.header.frame_id, self.radius))
+        frame = people_to_frame(people, detections, transform.header.frame_id, self.radius)
+        self.publisher.publish(frame)
+        self.marker_publisher.publish(frame_to_markers(frame))
 
 
 def main() -> None:

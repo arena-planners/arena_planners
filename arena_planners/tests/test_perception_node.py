@@ -1,4 +1,4 @@
-"""perception_node moves person detections from the lidar frame into the map and publishes tracked Pedestrians."""
+"""perception_node moves person detections from the sensor frame into the map and publishes a PedestrianFrame."""
 
 from __future__ import annotations
 
@@ -10,11 +10,13 @@ pytest.importorskip("vision_msgs")
 
 from geometry_msgs.msg import TransformStamped
 from vision_msgs.msg import Detection3D, Detection3DArray, ObjectHypothesisWithPose
+from visualization_msgs.msg import Marker
 
 from arena_planners.people_tracker import TrackedPerson
 from arena_planners.perception_node import (
     detections_to_map_points,
-    people_to_pedestrians,
+    frame_to_markers,
+    people_to_frame,
 )
 
 
@@ -61,19 +63,34 @@ def test_no_detections_gives_no_points():
     assert scores.shape == (0,)
 
 
-def test_tracked_people_become_pedestrians_with_id_velocity_and_radius():
+def test_tracked_people_become_a_frame_with_id_velocity_and_radius():
     people = [TrackedPerson(3, 1.0, 2.0, 0.5, -0.2), TrackedPerson(8, 4.0, 4.0, 0.0, 0.0)]
 
-    out = people_to_pedestrians(people, _detections([]), "map", 0.3)
+    out = people_to_frame(people, _detections([]), "map", 0.3)
 
-    assert [p.id for p in out.pedestrians] == [3, 8]
-    assert (out.pedestrians[0].twist.linear.x, out.pedestrians[0].twist.linear.y) == pytest.approx((0.5, -0.2))
-    assert (out.pedestrians[0].pose.position.x, out.pedestrians[0].pose.position.y) == pytest.approx((1.0, 2.0))
-    assert all(p.radius == pytest.approx(0.3) for p in out.pedestrians)
+    assert list(out.id) == [3, 8]
+    assert list(out.position) == pytest.approx([1.0, 2.0, 0.0, 4.0, 4.0, 0.0])
+    assert list(out.linear) == pytest.approx([0.5, -0.2, 0.0, 0.0, 0.0, 0.0])
+    assert list(out.radius) == pytest.approx([0.3, 0.3])
+    assert len(out.orientation) == 8
+    assert list(out.driven_offset) == [0, 0, 0]
     assert out.header.frame_id == "map"
 
 
 def test_header_keeps_the_scan_stamp_for_latency():
-    out = people_to_pedestrians([], _detections([]), "map", 0.25)
+    out = people_to_frame([], _detections([]), "map", 0.25)
 
     assert (out.header.stamp.sec, out.header.stamp.nanosec) == (12, 300_000_000)
+
+
+def test_perceived_people_become_a_cylinder_and_an_id_label_each():
+    frame = people_to_frame([TrackedPerson(3, 1.0, 2.0, 0.5, -0.2)], _detections([]), "map", 0.3)
+
+    markers = frame_to_markers(frame).markers
+
+    assert markers[0].action == Marker.DELETEALL
+    assert [m.type for m in markers[1:]] == [Marker.CYLINDER, Marker.TEXT_VIEW_FACING]
+    assert (markers[1].pose.position.x, markers[1].pose.position.y) == pytest.approx((1.0, 2.0))
+    assert markers[1].scale.x == pytest.approx(0.6)
+    assert markers[2].text == "3"
+    assert markers[1].header.frame_id == "map"
