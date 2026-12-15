@@ -191,3 +191,8 @@
 	planner = xmobility
 	branch = master
 	update = rebase
+[submodule "detectors/dr_spaam"]
+	path = detectors/dr_spaam
+	url = https://github.com/arena-planners/dr_spaam.git
+	branch = master
+	update = rebase

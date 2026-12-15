@@ -14,6 +14,7 @@ setup(
     entry_points={
         "console_scripts": [
             "cohan_peds_bridge = arena_planners.cohan_peds_bridge:main",
+            "perception_node = arena_planners.perception_node:main",
         ],
         "arena_mcp.domains": [
             "planners = arena_planners.mcp:domain",
