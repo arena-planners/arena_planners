@@ -196,3 +196,8 @@
 	url = https://github.com/arena-planners/dr_spaam.git
 	branch = master
 	update = rebase
+[submodule "detectors/rtdetr"]
+	path = detectors/rtdetr
+	url = https://github.com/arena-planners/rtdetr.git
+	branch = master
+	update = rebase
