@@ -26,8 +26,15 @@ The `robot.mobile:=drl` adapter (in `arena_runtime`'s env layer) spawns the plan
 
 `robot.mobile.peds:=perceived` starts two nodes in the robot's namespace (`DrlBringup`, through `arena_robots`' `launch/adapters/mobile/drl_perception.launch.py`) and points the planner's pedestrian input at their output:
 
-1. `arena_detectors_dr_spaam` ([detectors/dr_spaam](detectors/dr_spaam/README.md), GPL, its own repository): reads the robot's 2D lidar and publishes the people it finds as `vision_msgs/Detection3DArray` on `dr_spaam/detections`, in the lidar frame with the scan's stamp.
-2. `arena_planners.perception_node` (`perception_node.py`): moves each detection into the `map` frame with TF at the scan's stamp and publishes `arena_people_msgs/Pedestrians` on `perceived_peds`, keeping the scan's stamp so latency can be measured. Without a tracker, every detection gets a new id that is never reused and zero velocity.
+1. The detector chosen with `robot.mobile.detector:=<name>` (default `dr_spaam`, [detectors/dr_spaam](detectors/dr_spaam/README.md), GPL, its own repository): reads one robot sensor and publishes the people it finds as `vision_msgs/Detection3DArray` on `people_detections`, in the sensor's frame with the sensor's stamp.
+2. `arena_planners.perception_node` (`perception_node.py`): moves each detection into the `map` frame with TF at the scan's stamp and publishes `arena_people_msgs/Pedestrians` on `perceived_peds`, keeping the scan's stamp so latency can be measured. Before publishing, `people_tracker.py` runs ByteTrack (`trackers` library, Apache-2.0) on the map points, each turned into a 1.0 m square so ByteTrack's box matching works. Matching uses GIoU with ByteTrackV2's pedestrian threshold (-0.7) and the velocity is the library's Kalman filter estimate. A person is published once seen in 2 scans in a row and keeps their id for 1 s without detections. The tracker needs the `perception` extra in the Arena runtime venv: `uv pip install --python /opt/venv/bin/python -r arena_planners/arena_planners/pyproject.toml --extra perception` (from the Arena root).
+
+## Adding a detector
+
+1. Create a ROS package `arena_detectors_<name>` under `detectors/<name>/` whose `uv_venv` holds the detector's own dependencies (like the planners).
+2. Install a `detector.yaml` to its share directory: `sensor` (the robot sensor type it reads, e.g. `laserscan`), `script` (the node file, also installed to share) and `license`.
+3. The node takes the sensor topic as its `input_topic` parameter and publishes `vision_msgs/Detection3DArray` on `people_detections`, keeping the sensor message's header and putting each person's score in `results[0].hypothesis.score` and position in `results[0].pose`.
+4. Run it with `robot.mobile.peds:=perceived robot.mobile.detector:=<name>`.
 
 ## Adding a planner
 

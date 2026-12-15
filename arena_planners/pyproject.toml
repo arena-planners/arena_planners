@@ -17,6 +17,8 @@ dynamic = ["scripts", "entry-points"]
 
 [project.optional-dependencies]
 test = ["pytest>=7"]
+# perception_node only (runs in the Arena runtime venv); planner venvs don't need it.
+perception = ["supervision>=0.26", "trackers==2.7.1"]
 
 [tool.setuptools.packages.find]
 where = ["."]

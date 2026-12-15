@@ -1,7 +1,8 @@
-"""Perception node: person detections (lidar frame) -> arena_people_msgs/Pedestrians on perceived_peds (map frame)."""
+"""Perception node: person detections (lidar frame) -> tracked arena_people_msgs/Pedestrians on perceived_peds (map)."""
 
 from __future__ import annotations
 
+import numpy as np
 import rclpy
 import rclpy.duration
 import rclpy.time
@@ -14,36 +15,50 @@ from rclpy.node import Node
 from tf2_geometry_msgs import do_transform_point
 from vision_msgs.msg import Detection3DArray
 
+from arena_planners.people_tracker import PeopleTracker, TrackedPerson
+
 
 class PerceptionParams(ParamGroup):
     DETECTIONS_TOPIC = Param[str](
-        "detections_topic", "dr_spaam/detections", "Person detections to read (vision_msgs/Detection3DArray)."
+        "detections_topic", "people_detections", "Person detections to read (vision_msgs/Detection3DArray)."
     )
     OUTPUT_TOPIC = Param[str]("output_topic", "perceived_peds", "Where the perceived pedestrians are published.")
     TARGET_FRAME = Param[str]("target_frame", "map", "Frame the pedestrians are published in.")
     RADIUS = Param[float]("radius", 0.25, "Radius (m) given to every perceived pedestrian.")
 
 
-def detections_to_pedestrians(
-    detections: Detection3DArray, transform: TransformStamped, first_id: int, radius: float
-) -> Pedestrians:
-    """One Pedestrian per detection in the transform's frame, with ids first_id, first_id + 1, ... and no velocity."""
-    out = Pedestrians()
-    out.header.stamp = detections.header.stamp  # the sensor's time, so latency can be measured
-    out.header.frame_id = transform.header.frame_id
-    pedestrians: list[Pedestrian] = []
-    for i, detection in enumerate(detections.detections):
+def detections_to_map_points(
+    detections: Detection3DArray, transform: TransformStamped
+) -> tuple[np.ndarray, np.ndarray]:
+    """(N, 2) x, y of every detection in the transform's frame, and their (N,) scores."""
+    points = []
+    scores = []
+    for detection in detections.detections:
         point = PointStamped()
         point.header = detections.header
         point.point = detection.results[0].pose.pose.position
         moved = do_transform_point(point, transform)
+        points.append((moved.point.x, moved.point.y))
+        scores.append(detection.results[0].hypothesis.score)
+    return np.array(points, dtype=float).reshape(-1, 2), np.array(scores, dtype=float)
 
+
+def people_to_pedestrians(
+    people: list[TrackedPerson], detections: Detection3DArray, frame_id: str, radius: float
+) -> Pedestrians:
+    out = Pedestrians()
+    out.header.stamp = detections.header.stamp  # the sensor's time, so latency can be measured
+    out.header.frame_id = frame_id
+    pedestrians: list[Pedestrian] = []
+    for person in people:
         pedestrian = Pedestrian()
-        pedestrian.id = first_id + i
-        pedestrian.name = f"detection_{pedestrian.id}"
-        pedestrian.pose.position.x = moved.point.x
-        pedestrian.pose.position.y = moved.point.y
+        pedestrian.id = person.id
+        pedestrian.name = f"track_{person.id}"
+        pedestrian.pose.position.x = person.x
+        pedestrian.pose.position.y = person.y
         pedestrian.pose.orientation.w = 1.0
+        pedestrian.twist.linear.x = person.vx
+        pedestrian.twist.linear.y = person.vy
         pedestrian.radius = radius
         pedestrians.append(pedestrian)
     out.pedestrians = pedestrians
@@ -56,8 +71,7 @@ class PerceptionNode(Node):
         params = PerceptionParams(self)
         self.target_frame = params.TARGET_FRAME.value
         self.radius = params.RADIUS.value
-        # No tracker yet: every detection gets a new id, never reused, so no planner mistakes two people for one.
-        self.next_id = 1
+        self.tracker = PeopleTracker()
         self.tf_buffer = tf2_ros.Buffer()
         self.tf_listener = tf2_ros.TransformListener(self.tf_buffer, self)
         self.publisher = self.create_publisher(Pedestrians, params.OUTPUT_TOPIC.value, 10)
@@ -74,9 +88,9 @@ class PerceptionNode(Node):
         except tf2_ros.TransformException as exc:
             self.get_logger().warn(f"perception: no transform for this scan: {exc}", throttle_duration_sec=5.0)
             return
-        pedestrians = detections_to_pedestrians(detections, transform, self.next_id, self.radius)
-        self.next_id += len(pedestrians.pedestrians)
-        self.publisher.publish(pedestrians)
+        points, scores = detections_to_map_points(detections, transform)
+        people = self.tracker.update(points, scores)
+        self.publisher.publish(people_to_pedestrians(people, detections, transform.header.frame_id, self.radius))
 
 
 def main() -> None:
