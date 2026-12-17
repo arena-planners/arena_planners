@@ -1,0 +1,66 @@
+"""Give perceived people stable ids and a velocity, using ByteTrack from the `trackers` library."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import numpy as np
+import supervision as sv
+from trackers import ByteTrackTracker, GIoU
+
+BOX_SIZE = 1.0  # m, the square put around each point so the library's box matching works
+DETECTION_RATE = 10.0  # every detector publishes 10 times per second (README, "Adding a detector")
+MIN_GIOU = -0.7  # ByteTrackV2's (arXiv 2303.15334) pedestrian threshold
+
+
+@dataclass
+class TrackedPerson:
+    id: int
+    x: float
+    y: float
+    vx: float
+    vy: float
+
+
+class PeopleTracker:
+    """ByteTrack on map points, matched by GIoU like ByteTrackV2, velocity from its Kalman filter."""
+
+    # Tracking in the map frame (not the sensor frame) so the robot driving does not look like people moving.
+
+    def __init__(self) -> None:
+        self.tracker = ByteTrackTracker(
+            lost_track_buffer=30,  # 1 s: the library counts this in 30 fps frames and rescales by frame_rate
+            frame_rate=DETECTION_RATE,
+            track_activation_threshold=0.5,  # start a person only from a detection the detector is sure about
+            minimum_consecutive_frames=2,  # publish a person once seen in 2 scans in a row
+            high_conf_det_threshold=0.6,  # detections of 0.5-0.6 only keep already tracked people alive
+            iou=GIoU(),
+            minimum_iou_threshold=(MIN_GIOU + 1) / 2,  # the library rescales GIoU from [-1, 1] to [0, 1]
+        )
+
+    def update(self, points: np.ndarray, scores: np.ndarray) -> list[TrackedPerson]:
+        """Track one scan's map points and return the confirmed people."""
+        half = BOX_SIZE / 2
+        boxes = np.hstack([points - half, points + half]).reshape(-1, 4)
+        detections = sv.Detections(xyxy=boxes, confidence=scores, class_id=np.zeros(len(points), dtype=int))
+        tracked = self.tracker.update(detections)
+        if tracked.tracker_id is None:
+            return []
+
+        # The library's Kalman filter state per track: [x1, y1, x2, y2, vx1, vy1, vx2, vy2], velocities per scan.
+        kalman = {track.tracker_id: track.state_estimator.kf.state.reshape(-1) for track in self.tracker.tracks}
+        people = []
+        for box, track_id in zip(tracked.xyxy, tracked.tracker_id, strict=True):
+            if track_id < 0:  # not confirmed yet
+                continue
+            state = kalman[track_id]
+            people.append(
+                TrackedPerson(
+                    id=int(track_id) + 1,  # ids start at 1
+                    x=float(box[0] + box[2]) / 2,
+                    y=float(box[1] + box[3]) / 2,
+                    vx=float(state[4] + state[6]) / 2 * DETECTION_RATE,
+                    vy=float(state[5] + state[7]) / 2 * DETECTION_RATE,
+                )
+            )
+        return people
