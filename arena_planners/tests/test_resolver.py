@@ -17,6 +17,7 @@ from arena_planners.resolver import (
     list_available,
     planner_dir,
     resolve,
+    searchable,
 )
 
 
@@ -112,7 +113,7 @@ def test_resolve_nav2_by_short_name(ws):
     assert result.source == "nav2"
     assert result.adapter_kind == "nav2"
     assert result.selector_value == "mppi"
-    assert result.selector_key == "local_planner"
+    assert result.selector_key == "controller"
 
 
 @pytest.mark.skipif(not _has_ament_index(), reason="ament_index_python not available")
@@ -120,7 +121,7 @@ def test_resolve_nav2_full_name(ws):
     result = resolve("nav2_mppi_controller::MPPIController", workspace_root=ws)
     assert result.source == "nav2"
     assert result.selector_value == "mppi"
-    assert result.selector_key == "local_planner"
+    assert result.selector_key == "controller"
 
 
 @pytest.mark.skipif(not _has_ament_index(), reason="ament_index_python not available")
@@ -128,7 +129,7 @@ def test_resolve_nav2_full_name(ws):
 def test_resolve_nav2_global_planner(ws, name):
     result = resolve(name, workspace_root=ws)
     assert result.adapter_kind == "nav2"
-    assert (result.selector_key, result.selector_value) == ("global_planner", "smac_2d")
+    assert (result.selector_key, result.selector_value) == ("planner", "smac_2d")
 
 
 @pytest.mark.skipif(not _has_ament_index(), reason="ament_index_python not available")
@@ -143,6 +144,28 @@ def test_listed_nav2_names_resolve_to_themselves(ws):
     assert {"mppi", "navfn"} <= set(names)
     for name in names:
         assert resolve(name, workspace_root=ws).selector_value == name
+
+
+def test_a_driver_narrows_the_search_to_its_names(ws):
+    assert resolve("drlvo", workspace_root=ws, cap="mobile", driver="drl").adapter_kind == "drl"
+    assert resolve("jackal_drl_v1", workspace_root=ws, cap="mobile").selector_key == "agent"
+    with pytest.raises(ResolverError, match=r"does not fit driver 'nav2', names that fit: \[.*\]"):
+        resolve("drlvo", workspace_root=ws, cap="mobile", driver="nav2")
+    with pytest.raises(ResolverError, match="jackal_drl_v1"):
+        resolve("drlvo", workspace_root=ws, driver="rosnav_rl")
+
+
+def test_a_cap_without_drivers_to_search_takes_no_name(ws):
+    assert searchable("mobile") and searchable("mobile", "nav2")
+    assert not searchable("mobile", "external") and not searchable("arm")
+    with pytest.raises(ResolverError, match="does not fit cap 'arm'"):
+        resolve("drlvo", workspace_root=ws, cap="arm")
+
+
+@pytest.mark.skipif(not _has_ament_index(), reason="ament_index_python not available")
+def test_a_nav2_driver_keeps_a_name_the_registry_also_has(ws):
+    result = resolve("mppi", workspace_root=ws, cap="mobile", driver="nav2")
+    assert (result.adapter_kind, result.selector_key) == ("nav2", "controller")
 
 
 def test_registry_planner_of_kind_nav2_needs_its_plugin(ws):

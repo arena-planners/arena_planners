@@ -10,6 +10,7 @@ import sys
 import typing
 import warnings
 import xml.etree.ElementTree as ET
+from collections.abc import Collection
 from pathlib import Path
 
 from arena_planners import goal, registry
@@ -353,20 +354,38 @@ def _registry_package_name(name: str, *, workspace_root: Path | None = None) -> 
 
 
 _KIND_TO_SELECTOR_KEY: dict[str, str] = {
-    "controller": "local_planner",
-    "global_planner": "global_planner",
+    "controller": "controller",
+    "global_planner": "planner",
+}
+
+_SOURCE_DRIVERS: dict[str, tuple[str, ...]] = {
+    "registry": ("drl", "vla"),
+    "rosnav_rl": ("rosnav_rl",),
+    "nav2": ("nav2",),
+}
+
+CAP_DRIVERS: dict[str, frozenset[str]] = {
+    "mobile": frozenset(driver for drivers in _SOURCE_DRIVERS.values() for driver in drivers),
 }
 
 
-def resolve(name: str, *, workspace_root: Path | None = None) -> ResolvedPlanner:
-    """Look up `name` across all sources in priority order; warn on collisions."""
+def searchable(cap: str, driver: str | None = None) -> bool:
+    """True when `robot.<cap>.planner` names are looked up for that cap, and that driver when given."""
+    drivers = CAP_DRIVERS.get(cap, frozenset())
+    return bool(drivers) if driver is None else driver in drivers
+
+
+def resolve(
+    name: str, *, workspace_root: Path | None = None, cap: str | None = None, driver: str | None = None
+) -> ResolvedPlanner:
+    """Look up `name` across all sources in priority order, or only those of `cap` and `driver`; warn on collisions."""
     root = _find_workspace_root(workspace_root)
 
     reg_names = _registry_names(root)
     rl_names = _rosnav_rl_names(root)
     nav2_configs = _nav2_matches(name)
     is_nav2 = registry.kinds(root).get(name) == "nav2"
-    if is_nav2 and not nav2_configs:
+    if is_nav2 and not nav2_configs and driver in (None, "nav2"):
         raise ResolverError(f"planner '{name}' is registered but not installed. Run: arena feature planners add {name}")
 
     hits: list[str] = []
@@ -385,6 +404,16 @@ def resolve(name: str, *, workspace_root: Path | None = None) -> ResolvedPlanner
             f"To install a registry planner: arena feature planners add <name>"
         )
 
+    allowed = CAP_DRIVERS.get(cap, frozenset()) if cap is not None else None
+    if driver is not None:
+        allowed = frozenset({driver}) & (allowed if allowed is not None else frozenset({driver}))
+    if allowed is not None:
+        fitting = [hit for hit in hits if allowed & set(_SOURCE_DRIVERS[hit])]
+        if not fitting:
+            scope = f"driver {driver!r}" if driver is not None else f"cap {cap!r}"
+            raise ResolverError(f"planner '{name}' does not fit {scope}, names that fit: {names_for(allowed, root)}")
+        hits = fitting
+
     chosen = hits[0]
 
     if len(hits) > 1:
@@ -399,10 +428,11 @@ def resolve(name: str, *, workspace_root: Path | None = None) -> ResolvedPlanner
             raise ResolverError(
                 f"planner '{name}' is registered but not installed. Run: arena feature planners add {name}"
             )
+        vla = is_vla(name, workspace_root=root)
         return ResolvedPlanner(
             name=name,
             source="registry",
-            adapter_kind="vla" if is_vla(name, workspace_root=root) else "drl",
+            adapter_kind=driver if driver in ("drl", "vla") else "vla" if vla else "drl",
             selector_key="planner",
             selector_value=name,
             package_name=_registry_package_name(name, workspace_root=root),
@@ -428,6 +458,14 @@ def resolve(name: str, *, workspace_root: Path | None = None) -> ResolvedPlanner
         adapter_kind="nav2",
         selector_key=_KIND_TO_SELECTOR_KEY[nav2_config.kind],
         selector_value=nav2_config.name,
+    )
+
+
+def names_for(drivers: Collection[str], workspace_root: Path | None = None) -> list[str]:
+    """The planner names the given drivers accept."""
+    available = list_available(workspace_root=workspace_root)
+    return sorted(
+        {name for source, names in available.items() if set(drivers) & set(_SOURCE_DRIVERS[source]) for name in names}
     )
 
 
