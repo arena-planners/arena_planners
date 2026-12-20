@@ -77,7 +77,8 @@ if typing.TYPE_CHECKING:
 
 
 _PR_SET_PDEATHSIG = 1
-_PHYSICS_DT_TIMEOUT_S = 5.0
+_LOOP_PERIODS = ("sim.loop.physics", "sim.loop.ros")
+_LOOP_PERIODS_TIMEOUT_S = 5.0
 _PLANNER_THREAD_ENV = {
     "OMP_NUM_THREADS": "4",
     "MKL_NUM_THREADS": "4",
@@ -195,6 +196,12 @@ _CMD_VEL_QOS = rclpy.qos.QoSProfile(
     reliability=rclpy.qos.ReliabilityPolicy.RELIABLE,
     durability=rclpy.qos.DurabilityPolicy.VOLATILE,
 )
+
+
+def _sim_step(physics: float, ros: float) -> float:
+    """The ROS period where it is a whole number of physics steps, else the physics step."""
+    ratio = ros / physics
+    return ros if ratio >= 1.0 and math.isclose(ratio, round(ratio), rel_tol=1e-6) else physics
 
 
 def _load_manifest(manifest: dict | str) -> dict:
@@ -552,21 +559,26 @@ class PlannerEdgeNode(ArenaMixinNode):
                 self._advance_execution(features, self.sim_time.to_seconds())
 
     async def _snap_intervals(self) -> tuple[float, float]:
-        """Planner tick and follow tick snapped to whole physics steps so lockstep chunks and ticks coincide."""
+        """Planner tick and follow tick snapped to whole sim steps so lockstep chunks and ticks coincide."""
         requested = 1.0 / self._rate.value
         follow = min(requested, 1.0 / _FOLLOW_RATE_HZ)
-        client = self.create_client_wrapper(GetParameters, "/arena/get_parameters", timeout=_PHYSICS_DT_TIMEOUT_S)
+        client = self.create_client_wrapper(GetParameters, "/arena/get_parameters", timeout=_LOOP_PERIODS_TIMEOUT_S)
         dt: float | None = None
         try:
-            response = await client.call_timeout(GetParameters.Request(names=["physics_dt"]))
+            response = await client.call_timeout(GetParameters.Request(names=list(_LOOP_PERIODS)))
         except Exception as exc:
-            self.get_logger().warning(f"physics_dt read failed ({exc}), planner tick stays {requested:.4f}s")
+            self.get_logger().warning(f"sim loop periods read failed ({exc}), planner tick stays {requested:.4f}s")
         else:
             values = response.values if response is not None else []
-            if values and values[0].type == ParameterType.PARAMETER_DOUBLE and values[0].double_value > 0.0:
-                dt = values[0].double_value
+            periods = [
+                v.double_value for v in values if v.type == ParameterType.PARAMETER_DOUBLE and v.double_value > 0.0
+            ]
+            if len(periods) == len(_LOOP_PERIODS):
+                dt = _sim_step(*periods)
             else:
-                self.get_logger().warning(f"physics_dt unavailable on /arena, planner tick stays {requested:.4f}s")
+                self.get_logger().warning(
+                    f"sim loop periods unavailable on /arena, planner tick stays {requested:.4f}s"
+                )
         finally:
             self.destroy_client(client.client)
         if dt is None:
@@ -575,7 +587,7 @@ class PlannerEdgeNode(ArenaMixinNode):
         if abs(interval - requested) > 1e-9:
             self.get_logger().info(
                 f"planner_rate_hz={self._rate.value:g} snapped to {1.0 / interval:.3f} Hz "
-                f"({interval:.4f}s, physics_dt={dt:g})"
+                f"({interval:.4f}s, sim step {dt:g}s)"
             )
         return interval, max(1, round(follow / dt)) * dt
 
