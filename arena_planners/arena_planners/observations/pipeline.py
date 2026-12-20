@@ -185,7 +185,7 @@ class Pipeline:
                         "only the robot adapter can bind that to a topic"
                     )
                 topic = params.pop("topic", name)
-                source = cls_(name, topic=topic, **params)
+                source = cls_(name, topic=topic, node=node, **params)
             else:
                 source = cls_(name, node=node, source_frame=source_frame, target_frame=target_frame, **params)
             p.add(name, source)
