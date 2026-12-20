@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import logging
 import pathlib
+import random
 import sys
 import time
 import typing
@@ -206,6 +207,8 @@ class PlannerSDK:
     ) -> bool:
         """Return True to keep the main loop running, False to shut down."""
         if isinstance(frame, Reset):
+            if frame.seed is not None:
+                seed_rngs(frame.seed)
             if on_reset is not None:
                 on_reset(frame.episode_id, frame.initial_state)
             try:
@@ -292,6 +295,15 @@ class PlannerSDK:
             **self._extra_capabilities,
         }
         self._send_control(InitAck(capabilities=caps))
+
+
+def seed_rngs(seed: int) -> None:
+    """Seed the global generators a planner may draw from: random, and numpy and torch once imported."""
+    random.seed(seed)
+    if (numpy := sys.modules.get("numpy")) is not None:
+        numpy.random.seed(seed % 2**32)
+    if (torch := sys.modules.get("torch")) is not None:
+        torch.manual_seed(seed % 2**63)
 
 
 def main_loop(

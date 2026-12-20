@@ -623,13 +623,14 @@ class PlannerEdgeNode(ArenaMixinNode):
         self,
         episode_id: str,
         initial_state: dict | None = None,
+        seed: int | None = None,
     ) -> None:
         """Send Reset and await ResetAck; warn if round-trip exceeds one sim step."""
         t_before = self.sim_time
         self._stop_execution()
         if self._obs_manager is not None:
             self._obs_manager.reset()
-        self._send_control(Reset(episode_id=episode_id, initial_state=initial_state))
+        self._send_control(Reset(episode_id=episode_id, initial_state=initial_state, seed=seed))
         frame = await self._drain_until(ResetAck)
         if not isinstance(frame, ResetAck):
             raise ProtocolError(f"expected reset_ack, got {frame!r}")
