@@ -79,6 +79,8 @@ if typing.TYPE_CHECKING:
 _PR_SET_PDEATHSIG = 1
 _LOOP_PERIODS = ("sim.loop.physics", "sim.loop.ros")
 _LOOP_PERIODS_TIMEOUT_S = 5.0
+_LOOP_PERIODS_RETRY_S = 0.5
+_LOOP_PERIODS_DEADLINE_S = 60.0
 _PLANNER_THREAD_ENV = {
     "OMP_NUM_THREADS": "4",
     "MKL_NUM_THREADS": "4",
@@ -558,31 +560,34 @@ class PlannerEdgeNode(ArenaMixinNode):
                 features = self._filter_wire_features(self._obs_manager.collect())
                 self._advance_execution(features, self.sim_time.to_seconds())
 
+    async def _read_sim_step(self) -> float:
+        """The sim step /arena runs at, asked for until it answers, a RuntimeError after `_LOOP_PERIODS_DEADLINE_S`."""
+        client = self.create_client_wrapper(GetParameters, "/arena/get_parameters", timeout=_LOOP_PERIODS_TIMEOUT_S)
+        deadline = self.event_loop.time() + _LOOP_PERIODS_DEADLINE_S
+        try:
+            while True:
+                response = await client.call_timeout(GetParameters.Request(names=list(_LOOP_PERIODS)))
+                values = response.values if response is not None else []
+                periods = [
+                    v.double_value for v in values if v.type == ParameterType.PARAMETER_DOUBLE and v.double_value > 0.0
+                ]
+                if len(periods) == len(_LOOP_PERIODS):
+                    return _sim_step(*periods)
+                problem = (
+                    "no answer from /arena" if response is None else f"/arena has no {' and '.join(_LOOP_PERIODS)}"
+                )
+                if self.event_loop.time() >= deadline:
+                    raise RuntimeError(f"{problem} after {_LOOP_PERIODS_DEADLINE_S:g}s, the planner tick is unknown")
+                self.get_logger().warning(f"{problem}, asking again", throttle_duration_sec=10.0)
+                await asyncio.sleep(_LOOP_PERIODS_RETRY_S)
+        finally:
+            self.destroy_client(client.client)
+
     async def _snap_intervals(self) -> tuple[float, float]:
         """Planner tick and follow tick snapped to whole sim steps so lockstep chunks and ticks coincide."""
         requested = 1.0 / self._rate.value
         follow = min(requested, 1.0 / _FOLLOW_RATE_HZ)
-        client = self.create_client_wrapper(GetParameters, "/arena/get_parameters", timeout=_LOOP_PERIODS_TIMEOUT_S)
-        dt: float | None = None
-        try:
-            response = await client.call_timeout(GetParameters.Request(names=list(_LOOP_PERIODS)))
-        except Exception as exc:
-            self.get_logger().warning(f"sim loop periods read failed ({exc}), planner tick stays {requested:.4f}s")
-        else:
-            values = response.values if response is not None else []
-            periods = [
-                v.double_value for v in values if v.type == ParameterType.PARAMETER_DOUBLE and v.double_value > 0.0
-            ]
-            if len(periods) == len(_LOOP_PERIODS):
-                dt = _sim_step(*periods)
-            else:
-                self.get_logger().warning(
-                    f"sim loop periods unavailable on /arena, planner tick stays {requested:.4f}s"
-                )
-        finally:
-            self.destroy_client(client.client)
-        if dt is None:
-            return requested, follow
+        dt = await self._read_sim_step()
         interval = max(1, round(requested / dt)) * dt
         if abs(interval - requested) > 1e-9:
             self.get_logger().info(
