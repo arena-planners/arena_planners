@@ -467,7 +467,7 @@ class PlannerEdgeNode(ArenaMixinNode):
                 timing = {"sim": 0.0, "collect": 0.0, "action": 0.0}
                 pulsed_at = loop.time()
                 try:
-                    await self._beat.acquire(self._interval)
+                    await self._beat.acquire(self._interval, exact=True)
                     while not done.is_set():
                         await rate_events.get()
                         tick_start = loop.time()
