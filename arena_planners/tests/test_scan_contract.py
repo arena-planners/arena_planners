@@ -81,6 +81,41 @@ def test_sector_pads_uncovered_bearings():
     assert np.any(rear[q + m : 3 * q - m] < RANGE_MAX)
 
 
+def _corridor(bearing: np.ndarray) -> np.ndarray:
+    """Range along each bearing to a wall 1 m left of the robot and one 3 m right of it."""
+    s = np.sin(bearing)
+    side = np.where(s >= 0.0, 1.0, 3.0) / np.maximum(np.abs(s), 1e-9)
+    return np.minimum(side, RANGE_MAX)
+
+
+def _mounted(yaw: float, flipped: bool, angle_min: float = -np.pi, n: int = 1440) -> np.ndarray:
+    """The canonical scan of a scanner mounted at `yaw`, upside down when `flipped`, in the corridor."""
+    inc = -2.0 * angle_min / (n - 1)
+    angle = angle_min + inc * np.arange(n)
+    ranges = _corridor(yaw - angle if flipped else yaw + angle).astype(np.float32)
+    return canonical_scan(ranges, angle_min, inc, RANGE_MIN, RANGE_MAX, BEAMS, yaw=yaw, flipped=flipped)
+
+
+def test_the_mount_of_the_scanner_does_not_change_the_scan():
+    left, right = BEAMS // 4, 3 * BEAMS // 4
+    for yaw, flipped in ((0.0, False), (np.pi / 2, False), (np.pi / 4, False), (-np.pi / 4, True), (np.pi / 4, True)):
+        out = _mounted(yaw, flipped)
+        np.testing.assert_allclose((out[left], out[right]), (1.0, 3.0), atol=0.01, err_msg=f"{yaw} {flipped}")
+        np.testing.assert_allclose(out, _corridor(2 * np.pi * np.arange(BEAMS) / BEAMS), rtol=0.05)
+
+
+def test_a_flipped_sector_covers_the_side_it_looks_at():
+    out = _mounted(-np.pi / 4, True, angle_min=-0.75 * np.pi, n=541)
+    left, right = BEAMS // 4, 3 * BEAMS // 4
+    assert out[right] < 3.1
+    assert out[left + 4] == RANGE_MAX
+
+
+def test_an_aligned_mount_leaves_the_scan_bit_for_bit():
+    args = (_scan(640, -np.pi, 2 * np.pi / 639, np.inf), -np.pi, 2 * np.pi / 639, RANGE_MIN, RANGE_MAX, BEAMS)
+    np.testing.assert_array_equal(canonical_scan(*args), canonical_scan(*args, yaw=0.0, flipped=False))
+
+
 def test_degenerate_inputs():
     assert canonical_scan(np.array([]), 0.0, 0.1, RANGE_MIN, RANGE_MAX, BEAMS).size == 0
     out = canonical_scan(np.array([1.0]), 0.0, 0.0, RANGE_MIN, RANGE_MAX, BEAMS)

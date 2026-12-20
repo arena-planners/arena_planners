@@ -19,12 +19,10 @@ def canonical_scan(
     range_min: float,
     range_max: float,
     beams: int,
+    yaw: float = 0.0,
+    flipped: bool = False,
 ) -> np.ndarray:
-    """Resample a LaserScan to the canonical layout from its own angle_min/increment.
-
-    Non-returns (nan, inf, any value <= 0 or below range_min) read as range_max, values
-    clip to [range_min, range_max], bearings no beam covers fill with range_max.
-    """
+    """Resample a LaserScan to the canonical layout, the scanner's x axis at `yaw`, upside down when `flipped`."""
     r = np.array(ranges, dtype=np.float32)
     n = r.size
     if n == 0:
@@ -34,7 +32,8 @@ def canonical_scan(
     if n < 2 or angle_increment == 0.0:
         return np.full(beams, range_max, dtype=np.float32)
 
-    theta = _wrap(angle_min + angle_increment * np.arange(n, dtype=np.float64))
+    bearing = angle_min + angle_increment * np.arange(n, dtype=np.float64)
+    theta = _wrap(yaw - bearing if flipped else yaw + bearing)
     order = np.argsort(theta, kind="stable")
     theta = theta[order]
     r = r[order]
