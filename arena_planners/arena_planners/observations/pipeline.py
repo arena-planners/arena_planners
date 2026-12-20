@@ -12,6 +12,7 @@ already exist via the Generator base class in data_sources.base).
 from __future__ import annotations
 
 import time
+from collections.abc import Iterable
 from typing import Any
 
 from arena_rclpy_mixins import Namespace
@@ -82,7 +83,41 @@ class Pipeline:
         else:
             raise KeyError(f"alias {alias!r} -> unknown target {target!r}")
 
-    def collect(self) -> dict[str, Any]:
+    def follow_steps(self, step_s: float) -> None:
+        """Expect samples in step with a sim of `step_s` steps, so `owed` can name the ones a tick still lacks."""
+        for source in self._sources():
+            if isinstance(source, (Collector, RobotPoseTFGenerator)):
+                source.follow_steps(step_s)
+
+    def _sources(self) -> list[DataSource]:
+        return list({id(s): s for s in (*self._collectors.values(), *self._generators.values())}.values())
+
+    def owed(self, now_ns: int) -> dict[str, bool]:
+        """The sources whose sample for `now_ns` is under way, False where that is not certain."""
+        owed: dict[str, bool] = {}
+        for source in self._sources():
+            if isinstance(source, (Collector, RobotPoseTFGenerator)) and (state := source.owed(now_ns)) is not False:
+                owed[source.name] = state is True
+        return owed
+
+    def beat_ns(self, now_ns: int, within_s: float) -> int | None:
+        """The oldest sample stamp a tick at `now_ns` takes from sources of a beat up to `within_s`, if any."""
+        stamps = (s.beat_ns(now_ns, within_s) for s in self._sources() if isinstance(s, Collector))
+        return min((s for s in stamps if s is not None), default=None)
+
+    def miss(self, names: Iterable[str]) -> list[str]:
+        """Note that the samples of `names` never came, the sources no longer waited for."""
+        return [
+            source.name
+            for source in self._sources()
+            if source.name in names and isinstance(source, Collector) and source.miss()
+        ]
+
+    def collect(self, now_ns: int | None = None) -> dict[str, Any]:
+        """The value of every source, as of the sim time `now_ns` when given."""
+        if now_ns is not None:
+            for collector in {id(c): c for c in self._collectors.values()}.values():
+                collector.select(now_ns)
         out: dict[str, Any] = {name: c.get_observation() for name, c in self._collectors.items()}
         computed: dict[int, Any] = {}
         for name, gen in self._generators.items():

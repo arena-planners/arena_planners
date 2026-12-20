@@ -85,6 +85,9 @@ class LaserScanCollector(Collector[sensor_msgs.LaserScan, LidarRanges]):
 
 
 class OdometryCollector(Collector[nav_msgs.Odometry, RobotState]):
+    period_s = 0.0
+    lag_steps = 1
+
     def _preprocess(self, msg: nav_msgs.Odometry) -> RobotState:
         pose2d = pose3d_to_pose2d(msg.pose.pose)
         return np.array(
@@ -109,6 +112,8 @@ class PoseStampedCollector(Collector[geometry_msgs.PoseStamped, Pose2D]):
 class PathCollector(Collector[nav_msgs.Path, NavigationPath]):
     """Flattens nav_msgs/Path poses to (N, 3) ndarray: [x, y, yaw]."""
 
+    strict = True
+
     def _preprocess(self, msg: nav_msgs.Path) -> NavigationPath:
         if not msg.poses:
             return np.empty((0, 3), dtype=Pose2DType)
@@ -120,6 +125,8 @@ class PathCollector(Collector[nav_msgs.Path, NavigationPath]):
 
 
 class TwistCollector(Collector[geometry_msgs.Twist, RobotVelocity]):
+    stamped = False
+
     def _preprocess(self, msg: geometry_msgs.Twist) -> RobotVelocity:
         return np.array((msg.linear.x, msg.linear.y, msg.angular.z), dtype=np.float32)
 
@@ -131,6 +138,8 @@ class OccupancyGridCollector(Collector[nav_msgs.OccupancyGrid, CostmapGrid]):
     by generators running in this process, and the bridge drops it rather than
     paying tens of kilobytes per tick to send it to every planner subprocess.
     """
+
+    strict = True
 
     def _preprocess(self, msg: nav_msgs.OccupancyGrid) -> CostmapGrid:
         info = msg.info

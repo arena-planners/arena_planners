@@ -15,12 +15,13 @@ import uuid
 
 import geometry_msgs.msg
 import numpy as np
+import rclpy.client
 import rclpy.publisher
 import rclpy.qos
 import yaml
 from arena_rclpy_mixins import ArenaMixinNode
 from arena_rclpy_mixins.params import Param, Range, declare
-from arena_rclpy_mixins.Time import Time
+from arena_rclpy_mixins.Time import Time, TimeNode
 from arena_robots.lockstep_beat import LockstepBeat
 from rcl_interfaces.msg import ParameterType
 from rcl_interfaces.srv import GetParameters
@@ -91,6 +92,13 @@ _PLANNER_THREAD_ENV = {
 _TIMING_LOG_EVERY = 100
 _FOLLOW_RATE_HZ = 20.0
 _TICK_EPS_S = 1e-6
+_BEAT_TOLERANCE = 1.05
+_TAKEN_TIMEOUT_S = 0.5
+_TAKEN_CHECKS = 3
+_INPUT_TIMEOUT_S = 1.0
+_FIRST_INPUT_TIMEOUT_S = 10.0
+_INPUT_GRACE_S = 0.05
+_INPUT_POLL_S = 0.002
 _WARN_FIRST_S = 1.0
 _WARN_MAX_S = 60.0
 
@@ -215,6 +223,34 @@ def _load_manifest(manifest: dict | str) -> dict:
         return yaml.safe_load(fh) or {}
 
 
+class _Ticks:
+    """Sim times of a fixed period, counted from the start or the last `restart`."""
+
+    def __init__(self, node: TimeNode, period: float) -> None:
+        self._period = period
+        self._last = node.sim_time
+        self._loop = asyncio.get_running_loop()
+        self._queue: asyncio.Queue[Time] = asyncio.Queue()
+        self._remove = node.on_clock(self._on_clock)
+
+    def _on_clock(self, now: Time) -> None:
+        elapsed = (now - self._last).to_seconds()
+        if elapsed >= self._period - _TICK_EPS_S or elapsed < 0.0:
+            self._last = now
+            self._loop.call_soon_threadsafe(self._queue.put_nowait, now)
+
+    def restart(self, now: Time) -> None:
+        self._last = now
+        while not self._queue.empty():
+            self._queue.get_nowait()
+
+    async def get(self) -> Time:
+        return await self._queue.get()
+
+    def close(self) -> None:
+        self._remove()
+
+
 class PlannerEdgeNode(ArenaMixinNode):
     """Edge-side ROS node that owns one planner subprocess and drives the obs/action loop."""
 
@@ -231,6 +267,7 @@ class PlannerEdgeNode(ArenaMixinNode):
         simulation_namespace: str = "",
         velocity_limits: dict[str, tuple[float, float]] | None = None,
         deadline_s: float = 0.0,
+        command_topic: str = "",
         **kwargs: object,
     ) -> None:
         super().__init__(node_name, namespace=namespace, use_global_arguments=False, **kwargs)
@@ -243,6 +280,7 @@ class PlannerEdgeNode(ArenaMixinNode):
         self._simulation_namespace = simulation_namespace
         self._velocity_limits = velocity_limits or {}
         self._deadline_s = float(deadline_s)
+        self._command_topic = command_topic  # stamped cmd_vel the controller reads, empty = none
         self._primitives = Primitives()
         self._move_limits = Limits.from_velocity_limits(self._velocity_limits)
         self._chunk_config = ChunkConfig()
@@ -279,6 +317,14 @@ class PlannerEdgeNode(ArenaMixinNode):
         self._interval: float = 1.0 / self._rate.value
         self._follow_interval: float = 1.0 / _FOLLOW_RATE_HZ
         self._beat: LockstepBeat | None = None
+        self._ticks: _Ticks | None = None
+        self._resets: int = 0
+        self.lost_inputs: frozenset[str] = frozenset()
+        self._aligned: bool = False
+        self._turn = asyncio.Lock()  # held by a planner step and by a reset
+        self._sent: geometry_msgs.msg.Twist | None = None
+        self._taken = asyncio.Event()
+        self._controller: rclpy.client.Client | None = None
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -301,6 +347,11 @@ class PlannerEdgeNode(ArenaMixinNode):
             self._cmd_vel_topic,
             _CMD_VEL_QOS,
         )
+
+        if self._command_topic:
+            self.create_subscription(geometry_msgs.msg.TwistStamped, self._command_topic, self._on_command, 10)
+            controller = self._command_topic.rsplit("/", 1)[0]
+            self._controller = self.create_client(GetParameters, f"{controller}/get_parameters")
 
         from arena_planners.observations.pipeline import Pipeline  # noqa: PLC0415
 
@@ -464,21 +515,30 @@ class PlannerEdgeNode(ArenaMixinNode):
         self.get_logger().info(f"run_loop entered interval_s={self._interval:.4f} deadline_s={self._deadline_s:g}")
 
         try:
-            with self.sim_time_rate(1.0 / self._interval) as (done, rate_events):
-                loop = self.event_loop
-                follow = loop.create_task(self._follow_loop(done))
-                timing = {"sim": 0.0, "collect": 0.0, "action": 0.0}
-                pulsed_at = loop.time()
-                try:
-                    await self._beat.acquire(self._interval, exact=True)
-                    while not done.is_set():
-                        await rate_events.get()
-                        tick_start = loop.time()
-                        timing["sim"] += tick_start - pulsed_at
+            loop = self.event_loop
+            done = asyncio.Event()
+            ticks = self._ticks = _Ticks(self, self._interval)
+            follow = loop.create_task(self._follow_loop(done))
+            timing = {"sim": 0.0, "collect": 0.0, "action": 0.0}
+            pulsed_at = loop.time()
+            try:
+                await self._beat.acquire(self._interval, exact=True)
+                while not done.is_set():
+                    t = await ticks.get()
+                    resets = self._resets
+                    tick_start = loop.time()
+                    timing["sim"] += tick_start - pulsed_at
 
-                        t = self.sim_time
-                        features = self._filter_wire_features(self._obs_manager.collect())
+                    await self._await_inputs(t.to_nanoseconds())
+                    if not self._aligned and self._align(t):
+                        pulsed_at = loop.time()
+                        continue
+                    async with self._turn:
+                        if resets != self._resets:
+                            continue
+                        features = self._filter_wire_features(self._obs_manager.collect(t.to_nanoseconds()))
                         if self._execution is not None and self._advance_execution(features, t.to_seconds()):
+                            await self._await_taken()
                             self._beat.pulse(stamp=t.to_msg())
                             pulsed_at = loop.time()
                             continue
@@ -506,6 +566,7 @@ class PlannerEdgeNode(ArenaMixinNode):
                                 )
                             else:
                                 self._publish_action(frame, features)
+                                await self._await_taken()
                         else:
                             self.get_logger().warning(
                                 f"unexpected non-Action frame on action queue seq={self._seq}: "
@@ -513,22 +574,25 @@ class PlannerEdgeNode(ArenaMixinNode):
                             )
                         self._beat.pulse(stamp=t.to_msg())
                         pulsed_at = loop.time()
-                        if self._seq % _TIMING_LOG_EVERY == 0:
-                            avg = {k: 1e3 * v / _TIMING_LOG_EVERY for k, v in timing.items()}
-                            gens = " ".join(
-                                f"{k}={1e3 * v / _TIMING_LOG_EVERY:.1f}"
-                                for k, v in self._obs_manager.generator_seconds.items()
-                            )
-                            self.get_logger().info(
-                                f"tick wall ms (avg of {_TIMING_LOG_EVERY}): "
-                                f"sim={avg['sim']:.1f} collect={avg['collect']:.1f} action={avg['action']:.1f} "
-                                f"[{gens}]"
-                            )
-                            timing = dict.fromkeys(timing, 0.0)
-                            self._obs_manager.generator_seconds.clear()
-                finally:
-                    follow.cancel()
-                    await self._beat.release()
+                    if self._seq % _TIMING_LOG_EVERY == 0:
+                        avg = {k: 1e3 * v / _TIMING_LOG_EVERY for k, v in timing.items()}
+                        gens = " ".join(
+                            f"{k}={1e3 * v / _TIMING_LOG_EVERY:.1f}"
+                            for k, v in self._obs_manager.generator_seconds.items()
+                        )
+                        self.get_logger().info(
+                            f"tick wall ms (avg of {_TIMING_LOG_EVERY}): "
+                            f"sim={avg['sim']:.1f} collect={avg['collect']:.1f} action={avg['action']:.1f} "
+                            f"[{gens}]"
+                        )
+                        timing = dict.fromkeys(timing, 0.0)
+                        self._obs_manager.generator_seconds.clear()
+            finally:
+                done.set()
+                follow.cancel()
+                ticks.close()
+                self._ticks = None
+                await self._beat.release()
         except BaseException as exc:
             self.get_logger().error(f"run_loop crashed: {exc!r}")
             raise
@@ -551,6 +615,84 @@ class PlannerEdgeNode(ArenaMixinNode):
                 self.get_logger().warning(f"dropping stale Action seq={frame.seq} < sent={self._seq}")
                 continue
             return frame
+
+    async def on_beat(self, t: Time) -> bool:
+        """Whether the sensor the ticks follow samples at `t`, True without one."""
+        if self._obs_manager is None:
+            return True
+        now_ns = t.to_nanoseconds()
+        await self._await_inputs(now_ns)
+        beat_ns = self._obs_manager.beat_ns(now_ns, _BEAT_TOLERANCE * self._interval)
+        return beat_ns is None or beat_ns == now_ns
+
+    def _align(self, t: Time) -> bool:
+        """Count the ticks from the last sensor sample, True when that moves them."""
+        assert self._obs_manager is not None and self._ticks is not None and self._beat is not None
+        self._aligned = True
+        now_ns = t.to_nanoseconds()
+        beat_ns = self._obs_manager.beat_ns(now_ns, _BEAT_TOLERANCE * self._interval)
+        if beat_ns is None or not 0 < now_ns - beat_ns < round(self._interval * 1e9):
+            return False
+        start = Time.from_nanoseconds(beat_ns)
+        self._ticks.restart(start)
+        self._beat.pulse(stamp=start.to_msg())
+        return True
+
+    async def _await_inputs(self, now_ns: int) -> None:
+        """Wait for the samples of this tick, at most `_INPUT_TIMEOUT_S` of wall time, longer on an episode's first."""
+        assert self._obs_manager is not None
+        start = self.event_loop.time()
+        resets = self._resets
+        while owed := self._obs_manager.owed(now_ns):
+            waited = self.event_loop.time() - start
+            if resets != self._resets:
+                return
+            if waited >= (_FIRST_INPUT_TIMEOUT_S if self._driving and not self._aligned else _INPUT_TIMEOUT_S):
+                names = ", ".join(sorted(owed))
+                self.get_logger().warning(f"tick without its {names} sample", throttle_duration_sec=10.0)
+                if dropped := self._obs_manager.miss(owed):
+                    self.get_logger().warning(f"no longer waiting for the samples of {', '.join(sorted(dropped))}")
+                    self.lost_inputs |= frozenset(dropped)
+                return
+            if waited >= _INPUT_GRACE_S and not any(owed.values()):
+                return
+            await asyncio.sleep(_INPUT_POLL_S)
+
+    def _send(self, msg: geometry_msgs.msg.Twist) -> None:
+        if self._cmd_vel_pub is None:
+            return
+        self._sent = msg
+        self._taken.clear()
+        self._cmd_vel_pub.publish(msg)
+        self._standing = (self.sim_time, msg)
+
+    def _repeat_standing(self) -> None:
+        """Publish the last twist again until the planner's next tick is due."""
+        if self._standing is None or self._cmd_vel_pub is None:
+            return
+        since, msg = self._standing
+        if (self.sim_time - since).to_seconds() < self._interval - _TICK_EPS_S:
+            self._cmd_vel_pub.publish(msg)
+
+    def _on_command(self, msg: geometry_msgs.msg.TwistStamped) -> None:
+        if msg.twist == self._sent:
+            self.event_loop.call_soon_threadsafe(self._taken.set)
+
+    async def _await_taken(self) -> None:
+        """Wait until the controller holds the last command, at most `_TAKEN_TIMEOUT_S` of wall time."""
+        if self._sent is None or not self._command_topic or self.count_publishers(self._command_topic) == 0:
+            return
+        try:
+            async with asyncio.timeout(_TAKEN_TIMEOUT_S):
+                await self._taken.wait()
+                for _ in range(_TAKEN_CHECKS):
+                    if self._controller is not None and self._controller.service_is_ready():
+                        await self.await_ros(self._controller.call_async(GetParameters.Request()))
+        except TimeoutError:
+            self.get_logger().warning(
+                f"controller without the command on {self._command_topic} after {_TAKEN_TIMEOUT_S:g}s",
+                throttle_duration_sec=10.0,
+            )
 
     async def _follow_loop(self, done: asyncio.Event) -> None:
         """Keep a slow planner's command alive: drive the move or chunk in progress, or repeat the standing twist."""
@@ -592,6 +734,8 @@ class PlannerEdgeNode(ArenaMixinNode):
         requested = 1.0 / self._rate.value
         follow = min(requested, 1.0 / _FOLLOW_RATE_HZ)
         dt = await self._read_sim_step()
+        if self._obs_manager is not None:
+            self._obs_manager.follow_steps(dt)
         interval = max(1, round(requested / dt)) * dt
         if abs(interval - requested) > 1e-9:
             self.get_logger().info(
@@ -627,20 +771,29 @@ class PlannerEdgeNode(ArenaMixinNode):
         self,
         episode_id: str,
         initial_state: dict | None = None,
+        at: Time | None = None,
         seed: int | None = None,
     ) -> None:
-        """Send Reset and await ResetAck; warn if round-trip exceeds one sim step."""
+        """Send Reset, await ResetAck and count ticks from the sim time `at` (default now)."""
         t_before = self.sim_time
-        self._stop_execution()
-        if self._obs_manager is not None:
-            self._obs_manager.reset()
-        self._send_control(Reset(episode_id=episode_id, initial_state=initial_state, seed=seed))
-        frame = await self._drain_until(ResetAck)
-        if not isinstance(frame, ResetAck):
-            raise ProtocolError(f"expected reset_ack, got {frame!r}")
-        self._signal = ""
-        self._driving = True
-        t_after = self.sim_time
+        async with self._turn:
+            self._stop_execution()
+            if self._obs_manager is not None:
+                self._obs_manager.reset()
+            self._send_control(Reset(episode_id=episode_id, initial_state=initial_state, seed=seed))
+            frame = await self._drain_until(ResetAck)
+            if not isinstance(frame, ResetAck):
+                raise ProtocolError(f"expected reset_ack, got {frame!r}")
+            self._signal = ""
+            self._driving = True
+            self._resets += 1
+            self.lost_inputs = frozenset()
+            self._aligned = False
+            t_after = self.sim_time
+            if self._ticks is not None and self._beat is not None:
+                start = t_after if at is None else at
+                self._ticks.restart(start)
+                self._beat.pulse(stamp=start.to_msg())
         step_s = self._interval
         elapsed = (t_after - t_before).to_seconds()
         if elapsed > step_s:
@@ -694,7 +847,7 @@ class PlannerEdgeNode(ArenaMixinNode):
         if self._cmd_vel_pub is None:
             return
         if not self._driving:
-            self._cmd_vel_pub.publish(geometry_msgs.msg.Twist())
+            self._send(geometry_msgs.msg.Twist())
             return
         if action.action_type == "discrete":
             self._start_move(action.command, float(action.amount), features)
@@ -743,16 +896,7 @@ class PlannerEdgeNode(ArenaMixinNode):
             self.get_logger().warning(f"unknown action_type {action.action_type!r}")
             return
         self._clamp_to_limits(msg)
-        self._cmd_vel_pub.publish(msg)
-        self._standing = (self.sim_time, msg)
-
-    def _repeat_standing(self) -> None:
-        """Publish the last twist again until the planner's next tick is due."""
-        if self._standing is None or self._cmd_vel_pub is None:
-            return
-        since, msg = self._standing
-        if (self.sim_time - since).to_seconds() < self._interval - _TICK_EPS_S:
-            self._cmd_vel_pub.publish(msg)
+        self._send(msg)
 
     def _start_move(self, command: str, amount: float, features: dict) -> None:
         """Begin `command` and drive its first tick, or hold still for an empty or unusable command."""
@@ -820,8 +964,7 @@ class PlannerEdgeNode(ArenaMixinNode):
         msg.linear.x = v
         msg.angular.z = omega
         self._clamp_to_limits(msg)
-        self._cmd_vel_pub.publish(msg)
-        self._standing = (self.sim_time, msg)
+        self._send(msg)
 
     @staticmethod
     def _robot_pose(features: dict) -> typing.Sequence[float] | None:

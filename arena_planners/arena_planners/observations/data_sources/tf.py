@@ -15,6 +15,8 @@ from ..utils.pose import euler_from_quaternion
 from ..utils.types import Pose2D, Pose2DType
 from .base import Generator
 
+_STAMP_EPS_NS = 1_000_000
+
 
 class RobotPoseTFGenerator(Generator[Pose2D]):
     """Robot 2D pose (x, y, theta) from the TF tree."""
@@ -42,9 +44,25 @@ class RobotPoseTFGenerator(Generator[Pose2D]):
         self._tf_listener = tf2_ros.TransformListener(self._tf_buffer, node)
         self._last_pose: Pose2D | None = None
         self._ready = False
+        self._stepped = False
 
     def reset(self) -> None:
         self._last_pose = None
+
+    def follow_steps(self, step_s: float) -> None:
+        self._stepped = True
+
+    def owed(self, now_ns: int) -> bool | None:
+        """Whether the transform of `now_ns` has not arrived yet."""
+        if not self._stepped or not self._ready:
+            return False
+        try:
+            stamp = self._tf_buffer.lookup_transform(
+                self._target_frame, self._source_frame, rclpy.time.Time()
+            ).header.stamp
+        except (tf2_ros.LookupException, tf2_ros.ConnectivityException, tf2_ros.ExtrapolationException):
+            return False
+        return stamp.sec * 10**9 + stamp.nanosec < now_ns - _STAMP_EPS_NS
 
     def _generate(self, **kwargs: Any) -> Pose2D | None:
         if not self._ready:
