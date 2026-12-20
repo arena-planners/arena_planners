@@ -20,6 +20,7 @@ import rclpy.qos
 import yaml
 from arena_rclpy_mixins import ArenaMixinNode
 from arena_rclpy_mixins.params import Param, Range, declare
+from arena_rclpy_mixins.Time import Time
 from arena_robots.lockstep_beat import LockstepBeat
 from rcl_interfaces.msg import ParameterType
 from rcl_interfaces.srv import GetParameters
@@ -89,6 +90,7 @@ _PLANNER_THREAD_ENV = {
 }
 _TIMING_LOG_EVERY = 100
 _FOLLOW_RATE_HZ = 20.0
+_TICK_EPS_S = 1e-6
 _WARN_FIRST_S = 1.0
 _WARN_MAX_S = 60.0
 
@@ -263,6 +265,7 @@ class PlannerEdgeNode(ArenaMixinNode):
 
         self._cmd_vel_pub: rclpy.publisher.Publisher | None = None
         self._driving = False
+        self._standing: tuple[Time, geometry_msgs.msg.Twist] | None = None
         self._signal = ""
         self._seq: int = 0
         self._last_heartbeat_ns: int = 0
@@ -550,12 +553,13 @@ class PlannerEdgeNode(ArenaMixinNode):
             return frame
 
     async def _follow_loop(self, done: asyncio.Event) -> None:
-        """Drive the move or chunk in progress at the follow rate, so a slow planner's robot keeps its command alive."""
+        """Keep a slow planner's command alive: drive the move or chunk in progress, or repeat the standing twist."""
         assert self._obs_manager is not None
         with self.sim_time_rate(1.0 / self._follow_interval) as (_, events):
             while not done.is_set():
                 await events.get()
                 if self._execution is None:
+                    self._repeat_standing()
                     continue
                 features = self._filter_wire_features(self._obs_manager.collect())
                 self._advance_execution(features, self.sim_time.to_seconds())
@@ -740,6 +744,15 @@ class PlannerEdgeNode(ArenaMixinNode):
             return
         self._clamp_to_limits(msg)
         self._cmd_vel_pub.publish(msg)
+        self._standing = (self.sim_time, msg)
+
+    def _repeat_standing(self) -> None:
+        """Publish the last twist again until the planner's next tick is due."""
+        if self._standing is None or self._cmd_vel_pub is None:
+            return
+        since, msg = self._standing
+        if (self.sim_time - since).to_seconds() < self._interval - _TICK_EPS_S:
+            self._cmd_vel_pub.publish(msg)
 
     def _start_move(self, command: str, amount: float, features: dict) -> None:
         """Begin `command` and drive its first tick, or hold still for an empty or unusable command."""
@@ -798,6 +811,7 @@ class PlannerEdgeNode(ArenaMixinNode):
         """Drop the move or chunk in progress and stop the robot."""
         self._execution = None
         self._publish_twist(0.0, 0.0)
+        self._standing = None
 
     def _publish_twist(self, v: float, omega: float) -> None:
         if self._cmd_vel_pub is None:
@@ -807,6 +821,7 @@ class PlannerEdgeNode(ArenaMixinNode):
         msg.angular.z = omega
         self._clamp_to_limits(msg)
         self._cmd_vel_pub.publish(msg)
+        self._standing = (self.sim_time, msg)
 
     @staticmethod
     def _robot_pose(features: dict) -> typing.Sequence[float] | None:
