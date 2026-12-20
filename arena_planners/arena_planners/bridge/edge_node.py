@@ -619,13 +619,28 @@ class PlannerEdgeNode(ArenaMixinNode):
             return frame
 
     async def on_beat(self, t: Time) -> bool:
-        """Whether the sensor the ticks follow samples at `t`, True without one."""
+        """Whether the sensor the ticks follow sampled at `t`, waiting for one under way, True without one."""
         if self._obs_manager is None:
             return True
         now_ns = t.to_nanoseconds()
-        await self._await_inputs(now_ns)
-        beat_ns = self._obs_manager.beat_ns(now_ns, _BEAT_TOLERANCE * self._interval)
-        return beat_ns is None or beat_ns == now_ns
+        deadline = self.event_loop.time() + _INPUT_TIMEOUT_S
+        while (beat := self._obs_manager.beat(now_ns, _BEAT_TOLERANCE * self._interval)) is not None:
+            stamp_ns, owed = beat
+            if stamp_ns == now_ns:
+                return True
+            if owed is not True or self.event_loop.time() >= deadline:
+                return False
+            await asyncio.sleep(_INPUT_POLL_S)
+        return True
+
+    async def restart_ticks(self, t: Time) -> None:
+        """Count the ticks from the sim time `t` and drop the one under way, as a reset at `t` does."""
+        async with self._turn:
+            self._resets += 1
+            self._aligned = False
+            if self._ticks is not None and self._beat is not None:
+                self._ticks.restart(t)
+                self._beat.pulse(stamp=t.to_msg())
 
     def _align(self, t: Time) -> bool:
         """Count the ticks from the last sensor sample, True when that moves them."""

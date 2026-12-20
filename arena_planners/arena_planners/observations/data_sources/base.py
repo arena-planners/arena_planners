@@ -80,6 +80,7 @@ class Collector(Generic[RosMessageType, ProcessedDataType], DataSource):  # noqa
         self._absent = False
         self._lag_ns = round(lag_s * 1e9)
         self._grid: SampleGrid | SampleChain | None = None
+        self._last_ns: int | None = None
         self._node = node
         self.up_to_date_required = up_to_date_required
 
@@ -108,6 +109,7 @@ class Collector(Generic[RosMessageType, ProcessedDataType], DataSource):  # noqa
                 stamp = cast("Any", msg).header.stamp
                 stamp_ns = stamp.sec * 10**9 + stamp.nanosec
                 self._history.append((stamp_ns, self._value))
+                self._last_ns = stamp_ns
                 if self._grid is not None:
                     self._grid.observe(stamp_ns)
             self._stale = False
@@ -150,6 +152,15 @@ class Collector(Generic[RosMessageType, ProcessedDataType], DataSource):  # noqa
             return None
         with self._lock:
             return max((s[0] for s in self._history if s[0] <= now_ns - self._lag_ns), default=None)
+
+    def beat(self, now_ns: int, within_s: float) -> tuple[int | None, bool | None] | None:
+        """Newest sample stamp across resets and whether the next is due by `now_ns`, None past a `within_s` beat."""
+        if self.strict or self._grid is None or not self._period_s or self._period_s > within_s:
+            return None
+        with self._lock:
+            return None if self._last_ns is None else self._last_ns + self._lag_ns, self._grid.owed(
+                now_ns - self._lag_ns
+            )
 
     def miss(self) -> bool:
         """Count a tick whose sample never came, True once the source is no longer waited for."""

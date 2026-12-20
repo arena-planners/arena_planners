@@ -105,6 +105,13 @@ class Pipeline:
         stamps = (s.beat_ns(now_ns, within_s) for s in self._sources() if isinstance(s, Collector))
         return min((s for s in stamps if s is not None), default=None)
 
+    def beat(self, now_ns: int, within_s: float) -> tuple[int | None, bool | None] | None:
+        """`Collector.beat` of the first source with a beat of up to `within_s`, None without one."""
+        return next(
+            (b for s in self._sources() if isinstance(s, Collector) and (b := s.beat(now_ns, within_s)) is not None),
+            None,
+        )
+
     def miss(self, names: Iterable[str]) -> list[str]:
         """Note that the samples of `names` never came, the sources no longer waited for."""
         return [
