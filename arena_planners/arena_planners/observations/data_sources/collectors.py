@@ -94,6 +94,8 @@ class LaserScanCollector(Collector[sensor_msgs.LaserScan, LidarRanges]):
             self._canonical_beams or len(msg.ranges),
             yaw=0.0 if mount is None else float(mount["yaw"]),
             flipped=mount is not None and bool(mount["flipped"]),
+            x=0.0 if mount is None else float(mount["x"]),
+            y=0.0 if mount is None else float(mount["y"]),
         )
 
 

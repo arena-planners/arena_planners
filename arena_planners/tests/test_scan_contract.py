@@ -111,9 +111,33 @@ def test_a_flipped_sector_covers_the_side_it_looks_at():
     assert out[left + 4] == RANGE_MAX
 
 
+def test_a_scanner_off_the_center_is_measured_from_the_center():
+    x, y, n = 0.4, 0.3, 1440
+    inc = 2 * np.pi / (n - 1)
+    angle = -np.pi + inc * np.arange(n)
+    s = np.sin(np.pi / 4 + angle)
+    ranges = (np.where(s >= 0.0, 1.0 - y, 3.0 + y) / np.maximum(np.abs(s), 1e-9)).astype(np.float32)
+    out = canonical_scan(
+        np.minimum(ranges, RANGE_MAX), -np.pi, inc, RANGE_MIN, RANGE_MAX, BEAMS, yaw=np.pi / 4, x=x, y=y
+    )
+    np.testing.assert_allclose((out[BEAMS // 4], out[3 * BEAMS // 4]), (1.0, 3.0), atol=0.01)
+
+
+def test_bearings_an_off_center_scanner_does_not_reach_read_free():
+    x, n = 0.2, 441
+    inc = np.deg2rad(220.0) / (n - 1)
+    angle = np.deg2rad(-110.0) + inc * np.arange(n)
+    ranges = np.where(np.sin(angle) > 0.0, 0.5 / np.maximum(np.sin(angle), 1e-9), np.inf).astype(np.float32)
+    out = canonical_scan(np.minimum(ranges, RANGE_MAX), np.deg2rad(-110.0), inc, RANGE_MIN, RANGE_MAX, BEAMS, x=x)
+    phi = 2 * np.pi * np.arange(BEAMS) / BEAMS
+    left = (phi > np.deg2rad(30.0)) & (phi < np.deg2rad(85.0))
+    np.testing.assert_allclose(out[left], 0.5 / np.sin(phi[left]), rtol=0.02)
+    assert np.all(out[(phi > np.deg2rad(92.0)) & (phi < np.deg2rad(108.0))] == RANGE_MAX)
+
+
 def test_an_aligned_mount_leaves_the_scan_bit_for_bit():
     args = (_scan(640, -np.pi, 2 * np.pi / 639, np.inf), -np.pi, 2 * np.pi / 639, RANGE_MIN, RANGE_MAX, BEAMS)
-    np.testing.assert_array_equal(canonical_scan(*args), canonical_scan(*args, yaw=0.0, flipped=False))
+    np.testing.assert_array_equal(canonical_scan(*args), canonical_scan(*args, yaw=0.0, flipped=False, x=0.0, y=0.0))
 
 
 def test_degenerate_inputs():

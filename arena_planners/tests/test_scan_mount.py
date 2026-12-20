@@ -10,7 +10,7 @@ sensor_msgs = pytest.importorskip("sensor_msgs.msg")
 from arena_planners.observations.data_sources.collectors import LaserScanCollector  # noqa: E402
 
 BEAMS = 360
-UPSIDE_DOWN = {"base": "base_link", "yaw": 0.0, "flipped": True}
+UPSIDE_DOWN = {"base": "base_link", "yaw": 0.0, "flipped": True, "x": 0.0, "y": 0.0}
 
 
 def _hit_ray(frame_id: str, beam: int, mount: dict | None) -> int:
@@ -25,7 +25,12 @@ def _hit_ray(frame_id: str, beam: int, mount: dict | None) -> int:
 
 
 def test_a_scan_in_the_scanner_frame_is_turned_by_the_mount() -> None:
-    assert _hit_ray("env_0/robot/lidar_link", 90, {"base": "base_link", "yaw": np.pi / 2, "flipped": False}) == 180
+    assert (
+        _hit_ray(
+            "env_0/robot/lidar_link", 90, {"base": "base_link", "yaw": np.pi / 2, "flipped": False, "x": 0.0, "y": 0.0}
+        )
+        == 180
+    )
     assert _hit_ray("env_0/robot/lidar_link", 90, UPSIDE_DOWN) == 270
 
 

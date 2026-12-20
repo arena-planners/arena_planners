@@ -21,8 +21,10 @@ def canonical_scan(
     beams: int,
     yaw: float = 0.0,
     flipped: bool = False,
+    x: float = 0.0,
+    y: float = 0.0,
 ) -> np.ndarray:
-    """Resample a LaserScan to the canonical layout, the scanner's x axis at `yaw`, upside down when `flipped`."""
+    """Resample a LaserScan to the canonical layout around the center, the scanner at `x`, `y`, `yaw`."""
     r = np.array(ranges, dtype=np.float32)
     n = r.size
     if n == 0:
@@ -34,16 +36,20 @@ def canonical_scan(
 
     bearing = angle_min + angle_increment * np.arange(n, dtype=np.float64)
     theta = _wrap(yaw - bearing if flipped else yaw + bearing)
-    order = np.argsort(theta, kind="stable")
-    theta = theta[order]
-    r = r[order]
+    seen = theta
+    if x or y:
+        hit = r < range_max
+        px, py = x + r * np.cos(theta), y + r * np.sin(theta)
+        seen = np.where(hit, _wrap(np.arctan2(py, px)), theta)
+        r = np.where(hit, np.clip(np.hypot(px, py), range_min, range_max), r)
     phi = _wrap((_TAU / beams) * np.arange(beams, dtype=np.float64))
-    out = np.interp(phi, theta, r, period=_TAU)
+    by_seen = np.argsort(seen, kind="stable")
+    ordered = seen[by_seen]
+    out = np.interp(phi, ordered, r[by_seen], period=_TAU)
 
-    idx = np.searchsorted(theta, phi)
-    gap = np.minimum(
-        np.abs(_wrap(phi - theta[(idx - 1) % n])),
-        np.abs(_wrap(phi - theta[idx % n])),
-    )
-    out[gap > 1.5 * abs(angle_increment)] = range_max
+    idx = np.searchsorted(ordered, phi)
+    below, above = (idx - 1) % n, idx % n
+    gap = np.minimum(np.abs(_wrap(phi - ordered[below])), np.abs(_wrap(phi - ordered[above])))
+    apart = np.abs(by_seen[below] - by_seen[above]) != 1
+    out[apart & (gap > 1.5 * abs(angle_increment))] = range_max
     return out.astype(np.float32)
