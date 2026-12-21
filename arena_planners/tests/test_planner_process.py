@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import os
 import signal
 import sys
 import time
 
 import pytest
 
+from arena_planners.bridge.activity import is_running, process_tree
 from arena_planners.bridge.edge_node import PlannerProcess
 from arena_planners.bridge.transport import generate_transport_set
 
@@ -51,8 +53,8 @@ def test_stop_returns_within_grace():
     rc = proc.stop(grace_seconds=grace)
     elapsed = time.monotonic() - t0
 
-    # SIGTERM delivers before grace expires; SIGKILL is the fallback.
-    assert rc in (-signal.SIGTERM, -signal.SIGKILL)
+    # SIGINT delivers before grace expires, SIGTERM and SIGKILL are the fallbacks.
+    assert rc in (-signal.SIGINT, -signal.SIGTERM, -signal.SIGKILL)
     assert elapsed < grace + 30.0
 
 
@@ -90,7 +92,7 @@ def test_context_manager_starts_and_stops():
     with proc:
         assert proc.is_alive()
     assert not proc.is_alive()
-    assert proc.returncode in (-signal.SIGTERM, -signal.SIGKILL)
+    assert proc.returncode in (-signal.SIGINT, -signal.SIGTERM, -signal.SIGKILL)
 
 
 def test_context_manager_stops_on_exception():
@@ -147,3 +149,20 @@ def test_endpoint_env_vars_forwarded():
     _wait_for_exit(proc)
     rc = proc.stop(grace_seconds=0.5)
     assert rc == 0
+
+
+# ---------------------------------------------------------------------------
+# Descendants
+# ---------------------------------------------------------------------------
+
+
+def test_stop_ends_a_frozen_planner_behind_its_launcher():
+    proc = _make_process(["bash", "-c", '"$0" -c "import time; time.sleep(60)"; true', sys.executable])
+    proc.start()
+    deadline = time.monotonic() + 30.0
+    while len(tree := process_tree(proc.pid)) < 2 and time.monotonic() < deadline:
+        time.sleep(0.02)
+    os.kill(tree[-1].pid, signal.SIGSTOP)
+    proc.stop(grace_seconds=0.5)
+    assert len(tree) == 2
+    assert not any(map(is_running, tree))
