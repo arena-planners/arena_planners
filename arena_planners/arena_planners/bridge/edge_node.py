@@ -593,6 +593,8 @@ class PlannerEdgeNode(ArenaMixinNode):
                 ticks.close()
                 self._ticks = None
                 await self._beat.release()
+        except asyncio.CancelledError:
+            raise
         except BaseException as exc:
             self.get_logger().error(f"run_loop crashed: {exc!r}")
             raise
