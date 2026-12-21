@@ -27,6 +27,7 @@ from rcl_interfaces.msg import ParameterType
 from rcl_interfaces.srv import GetParameters
 from rclpy.impl.rcutils_logger import RcutilsLogger
 
+from ..observations.data_sources.collectors import StaleCrowdError
 from .chunk import (
     CHUNK_TYPES,
     ChunkConfig,
@@ -536,7 +537,13 @@ class PlannerEdgeNode(ArenaMixinNode):
                     async with self._turn:
                         if resets != self._resets:
                             continue
-                        features = self._filter_wire_features(self._obs_manager.collect(t.to_nanoseconds()))
+                        try:
+                            features = self._filter_wire_features(self._obs_manager.collect(t.to_nanoseconds()))
+                        except StaleCrowdError as exc:
+                            self._lose_input(exc)
+                            self._beat.pulse(stamp=t.to_msg())
+                            pulsed_at = loop.time()
+                            continue
                         if self._execution is not None and self._advance_execution(features, t.to_seconds()):
                             await self._await_taken()
                             self._beat.pulse(stamp=t.to_msg())
@@ -593,6 +600,8 @@ class PlannerEdgeNode(ArenaMixinNode):
                 ticks.close()
                 self._ticks = None
                 await self._beat.release()
+        except asyncio.CancelledError:
+            raise
         except BaseException as exc:
             self.get_logger().error(f"run_loop crashed: {exc!r}")
             raise
@@ -617,13 +626,28 @@ class PlannerEdgeNode(ArenaMixinNode):
             return frame
 
     async def on_beat(self, t: Time) -> bool:
-        """Whether the sensor the ticks follow samples at `t`, True without one."""
+        """Whether the sensor the ticks follow sampled at `t`, waiting for one under way, True without one."""
         if self._obs_manager is None:
             return True
         now_ns = t.to_nanoseconds()
-        await self._await_inputs(now_ns)
-        beat_ns = self._obs_manager.beat_ns(now_ns, _BEAT_TOLERANCE * self._interval)
-        return beat_ns is None or beat_ns == now_ns
+        deadline = self.event_loop.time() + _INPUT_TIMEOUT_S
+        while (beat := self._obs_manager.beat(now_ns, _BEAT_TOLERANCE * self._interval)) is not None:
+            stamp_ns, owed = beat
+            if stamp_ns == now_ns:
+                return True
+            if owed is not True or self.event_loop.time() >= deadline:
+                return False
+            await asyncio.sleep(_INPUT_POLL_S)
+        return True
+
+    async def restart_ticks(self, t: Time) -> None:
+        """Count the ticks from the sim time `t` and drop the one under way, as a reset at `t` does."""
+        async with self._turn:
+            self._resets += 1
+            self._aligned = False
+            if self._ticks is not None and self._beat is not None:
+                self._ticks.restart(t)
+                self._beat.pulse(stamp=t.to_msg())
 
     def _align(self, t: Time) -> bool:
         """Count the ticks from the last sensor sample, True when that moves them."""
@@ -637,6 +661,13 @@ class PlannerEdgeNode(ArenaMixinNode):
         self._ticks.restart(start)
         self._beat.pulse(stamp=start.to_msg())
         return True
+
+    def _lose_input(self, exc: StaleCrowdError) -> None:
+        """Stop the robot on an input gone stale, and count it lost so the episode fails with its reason."""
+        if exc.source not in self.lost_inputs:
+            self.get_logger().error(f"{exc}, stopping the robot")
+            self._stop_execution()
+        self.lost_inputs |= {exc.source}
 
     async def _await_inputs(self, now_ns: int) -> None:
         """Wait for the samples of this tick, at most `_INPUT_TIMEOUT_S` of wall time, longer on an episode's first."""
@@ -675,8 +706,12 @@ class PlannerEdgeNode(ArenaMixinNode):
             self._cmd_vel_pub.publish(msg)
 
     def _on_command(self, msg: geometry_msgs.msg.TwistStamped) -> None:
-        if msg.twist == self._sent:
-            self.event_loop.call_soon_threadsafe(self._taken.set)
+        self.event_loop.call_soon_threadsafe(self._take, msg.twist)
+
+    def _take(self, twist: geometry_msgs.msg.Twist) -> None:
+        """Mark the last command taken when the controller echoes it, checked against the command current now."""
+        if twist == self._sent:
+            self._taken.set()
 
     async def _await_taken(self) -> None:
         """Wait until the controller holds the last command, at most `_TAKEN_TIMEOUT_S` of wall time."""

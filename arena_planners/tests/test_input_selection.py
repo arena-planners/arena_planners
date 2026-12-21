@@ -10,8 +10,9 @@ pytest.importorskip("nav_msgs")
 from builtin_interfaces.msg import Time
 from geometry_msgs.msg import PoseStamped
 from nav_msgs.msg import Odometry, Path
+from sensor_msgs.msg import LaserScan
 
-from arena_planners.observations.data_sources.collectors import OdometryCollector, PathCollector
+from arena_planners.observations.data_sources.collectors import LaserScanCollector, OdometryCollector, PathCollector
 
 STEP_S = 0.0333
 STEP = round(STEP_S * 1e9)
@@ -79,3 +80,23 @@ def test_a_source_that_never_comes_after_a_reset_is_given_up_until_it_returns() 
     assert odometry.owed(9 * STEP) is False
     odometry.update(_odometry(9))
     assert odometry.owed(12 * STEP) is True
+
+
+def _scan(steps: int) -> LaserScan:
+    msg = LaserScan()
+    msg.header.stamp = _time(steps * STEP)
+    msg.angle_min, msg.angle_max, msg.angle_increment = -1.0, 1.0, 1.0
+    msg.ranges = [1.0, 1.0, 1.0]
+    return msg
+
+
+def test_the_scan_beat_survives_a_reset_and_names_the_next_scan_due() -> None:
+    scan = LaserScanCollector("laser_scan", "scan", period_s=6 * STEP_S)
+    scan.follow_steps(STEP_S)
+    assert scan.beat(0, 0.5) == (None, None)
+    for steps in (6, 12):
+        scan.update(_scan(steps))
+    scan.stale = True
+    assert scan.beat(15 * STEP, 0.5) == (12 * STEP, False)
+    assert scan.beat(18 * STEP, 0.5) == (12 * STEP, True)
+    assert scan.beat(18 * STEP, 0.1) is None
