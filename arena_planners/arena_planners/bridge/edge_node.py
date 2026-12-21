@@ -692,8 +692,12 @@ class PlannerEdgeNode(ArenaMixinNode):
             self._cmd_vel_pub.publish(msg)
 
     def _on_command(self, msg: geometry_msgs.msg.TwistStamped) -> None:
-        if msg.twist == self._sent:
-            self.event_loop.call_soon_threadsafe(self._taken.set)
+        self.event_loop.call_soon_threadsafe(self._take, msg.twist)
+
+    def _take(self, twist: geometry_msgs.msg.Twist) -> None:
+        """Mark the last command taken when the controller echoes it, checked against the command current now."""
+        if twist == self._sent:
+            self._taken.set()
 
     async def _await_taken(self) -> None:
         """Wait until the controller holds the last command, at most `_TAKEN_TIMEOUT_S` of wall time."""
