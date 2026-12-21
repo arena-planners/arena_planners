@@ -323,6 +323,7 @@ class PlannerEdgeNode(ArenaMixinNode):
         self.lost_inputs: frozenset[str] = frozenset()
         self._aligned: bool = False
         self._turn = asyncio.Lock()  # held by a planner step and by a reset
+        self._held = False
         self._sent: geometry_msgs.msg.Twist | None = None
         self._taken = asyncio.Event()
         self._controller: rclpy.client.Client | None = None
@@ -537,6 +538,10 @@ class PlannerEdgeNode(ArenaMixinNode):
                     async with self._turn:
                         if resets != self._resets:
                             continue
+                        if self._held:
+                            self._beat.pulse(stamp=t.to_msg())
+                            pulsed_at = loop.time()
+                            continue
                         try:
                             features = self._filter_wire_features(self._obs_manager.collect(t.to_nanoseconds()))
                         except StaleCrowdError as exc:
@@ -640,9 +645,14 @@ class PlannerEdgeNode(ArenaMixinNode):
             await asyncio.sleep(_INPUT_POLL_S)
         return True
 
+    def hold_ticks(self) -> None:
+        """Let the ticks pass without a planner step until `restart_ticks`."""
+        self._held = True
+
     async def restart_ticks(self, t: Time) -> None:
         """Count the ticks from the sim time `t` and drop the one under way, as a reset at `t` does."""
         async with self._turn:
+            self._held = False
             self._resets += 1
             self._aligned = False
             if self._ticks is not None and self._beat is not None:
