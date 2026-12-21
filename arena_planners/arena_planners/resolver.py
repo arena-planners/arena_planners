@@ -289,6 +289,7 @@ def planner_dir(name: str, *, workspace_root: Path | None = None) -> Path:
     Raises ResolverError if the planner is not known or not present on disk.
     """
     root = _find_workspace_root(workspace_root)
+    name = registry.canonical(name, root)
     local = root / _ARENA_PLANNERS_SUBDIR / name
     if (local / "planner.py").is_file():
         return local
@@ -380,6 +381,7 @@ def resolve(
 ) -> ResolvedPlanner:
     """Look up `name` across all sources in priority order, or only those of `cap` and `driver`; warn on collisions."""
     root = _find_workspace_root(workspace_root)
+    name = registry.canonical(name, root)
 
     reg_names = _registry_names(root)
     rl_names = _rosnav_rl_names(root)

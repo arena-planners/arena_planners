@@ -101,12 +101,6 @@
 	planner = navrep
 	branch = master
 	update = rebase
-[submodule "planners/sonic"]
-	path = planners/sonic
-	url = https://github.com/arena-planners/sonic.git
-	planner = sonic
-	branch = master
-	update = rebase
 [submodule "planners/hmpnav"]
 	path = planners/hmpnav
 	url = https://github.com/arena-planners/hmpnav.git
