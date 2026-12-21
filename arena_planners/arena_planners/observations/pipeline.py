@@ -16,6 +16,7 @@ from collections.abc import Iterable
 from typing import Any
 
 from arena_rclpy_mixins import Namespace
+from builtin_interfaces.msg import Time as TimeMsg
 from rclpy.node import Node
 from rclpy.qos import QoSProfile
 
@@ -70,6 +71,9 @@ class Pipeline:
             self._sub_handles.append(
                 self._node.create_subscription(source.message_type, topic, source.update, qos_value)
             )
+            if source.refusals:
+                refusals = str(base_ns(source.refusals)) if self._ns else source.refusals
+                self._sub_handles.append(self._node.create_subscription(TimeMsg, refusals, source.refused, 10))
         elif isinstance(source, Generator):
             self._generators[name] = source
         else:

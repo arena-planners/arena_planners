@@ -100,3 +100,36 @@ def test_the_scan_beat_survives_a_reset_and_names_the_next_scan_due() -> None:
     assert scan.beat(15 * STEP, 0.5) == (12 * STEP, False)
     assert scan.beat(18 * STEP, 0.5) == (12 * STEP, True)
     assert scan.beat(18 * STEP, 0.1) is None
+
+
+def test_a_refused_plan_leaves_the_last_one_in_force_until_the_next_is_due() -> None:
+    plan = PathCollector("global_plan", "plan", period_s=1.0, refusals="plan_refused")
+    plan.follow_steps(STEP_S)
+    plan.update(_path(10**9, 1.0))
+    assert plan.owed(2 * 10**9 + STEP) is True
+    plan.refused(_time(2 * 10**9))
+    assert plan.owed(2 * 10**9 + STEP) is False
+    plan.select(2 * 10**9 + STEP)
+    assert plan.get_observation()[0][0] == 1.0
+    assert plan.owed(3 * 10**9 + STEP) is True
+
+
+def test_a_plan_refused_at_the_start_of_an_episode_ends_the_wait_for_it() -> None:
+    plan = PathCollector("global_plan", "plan", period_s=1.0, refusals="plan_refused")
+    plan.follow_steps(STEP_S)
+    plan.update(_path(10**9, 1.0))
+    plan.stale = True
+    assert plan.owed(5 * 10**9) is True
+    plan.refused(_time(5 * 10**9))
+    assert plan.owed(5 * 10**9 + STEP) is False
+    assert plan.get_observation() is None
+    assert plan.owed(6 * 10**9 + STEP) is True
+
+
+def test_a_source_silent_after_a_refusal_is_given_up() -> None:
+    plan = PathCollector("global_plan", "plan", period_s=1.0, refusals="plan_refused")
+    plan.follow_steps(STEP_S)
+    plan.update(_path(10**9, 1.0))
+    assert [plan.miss() for _ in range(4)] == [False] * 4
+    plan.refused(_time(2 * 10**9))
+    assert [plan.miss() for _ in range(5)] == [False] * 4 + [True]
