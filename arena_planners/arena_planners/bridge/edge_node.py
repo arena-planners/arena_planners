@@ -5,11 +5,13 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import ctypes
+import itertools
 import math
 import os
 import signal
 import subprocess
 import threading
+import time
 import typing
 import uuid
 
@@ -28,6 +30,7 @@ from rcl_interfaces.srv import GetParameters
 from rclpy.impl.rcutils_logger import RcutilsLogger
 
 from ..observations.data_sources.collectors import StaleCrowdError
+from .activity import ActivityWatch, ProcessId, is_running, process_tree
 from .chunk import (
     CHUNK_TYPES,
     ChunkConfig,
@@ -100,6 +103,9 @@ _INPUT_TIMEOUT_S = 1.0
 _FIRST_INPUT_TIMEOUT_S = 10.0
 _INPUT_GRACE_S = 0.05
 _INPUT_POLL_S = 0.002
+_STOP_POLL_S = 0.02
+_LOOK_PERIOD_S = 1.0
+_FROZEN_LOOKS = 30
 _WARN_FIRST_S = 1.0
 _WARN_MAX_S = 60.0
 
@@ -157,6 +163,7 @@ class PlannerProcess:
         self._endpoints = endpoints
         self._extra_env = extra_env or {}
         self._proc: subprocess.Popen | None = None
+        self._tree: list[ProcessId] = []
 
     def start(self) -> None:
         env = os.environ.copy()
@@ -170,6 +177,11 @@ class PlannerProcess:
             env=env,
         )
 
+    @property
+    def pid(self) -> int:
+        assert self._proc is not None
+        return self._proc.pid
+
     def is_alive(self) -> bool:
         if self._proc is None:
             return False
@@ -181,20 +193,29 @@ class PlannerProcess:
             return None
         return self._proc.poll()
 
-    def stop(self, grace_seconds: float = 2.0) -> int:
+    def record_tree(self) -> None:
+        """Take the process and its present descendants as what `stop` ends."""
+        present = process_tree(self.pid) if self.is_alive() else []
+        self._tree = list(dict.fromkeys((*filter(is_running, self._tree), *present)))
+
+    def stop(self, grace_seconds: float = 2.0, *, leaving: bool = False) -> int:
+        """End the tree by SIGINT, SIGTERM and SIGKILL, `grace_seconds` apart, after as long unasked if `leaving`."""
         if self._proc is None:
             return 0
-        if self._proc.poll() is not None:
-            return self._proc.returncode  # type: ignore[return-value]
-        with contextlib.suppress(ProcessLookupError, PermissionError):
-            self._proc.terminate()
-        try:
-            self._proc.wait(timeout=grace_seconds)
-        except subprocess.TimeoutExpired:
-            with contextlib.suppress(ProcessLookupError, PermissionError):
-                self._proc.kill()
-            self._proc.wait()
-        return self._proc.returncode  # type: ignore[return-value]
+        self.record_tree()
+        if leaving:
+            self._await_exit(grace_seconds)
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGKILL):
+            for process in filter(is_running, self._tree):
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.kill(process.pid, sig)
+            self._await_exit(grace_seconds)
+        return self._proc.wait()
+
+    def _await_exit(self, timeout_s: float) -> None:
+        deadline = time.monotonic() + timeout_s
+        while (self.is_alive() or any(map(is_running, self._tree))) and time.monotonic() < deadline:
+            time.sleep(_STOP_POLL_S)
 
     def __enter__(self) -> PlannerProcess:
         self.start()
@@ -297,7 +318,9 @@ class PlannerEdgeNode(ArenaMixinNode):
         self._run_id: str = uuid.uuid4().hex
 
         self._action_queue: asyncio.Queue[Frame | _PlannerDiedError] = asyncio.Queue()
-        self._ack_queue: asyncio.Queue[Frame] = asyncio.Queue()
+        self._ack_queue: asyncio.Queue[Frame | _PlannerDiedError] = asyncio.Queue()
+        self._requests: tuple[tuple[int, str], ...] = ()  # replaced whole, the I/O thread reads it
+        self._request_ids = itertools.count()
         self._io_thread: threading.Thread | None = None
         self._io_stop = threading.Event()
         self._dead: str | None = None
@@ -323,6 +346,7 @@ class PlannerEdgeNode(ArenaMixinNode):
         self.lost_inputs: frozenset[str] = frozenset()
         self._aligned: bool = False
         self._turn = asyncio.Lock()  # held by a planner step and by a reset
+        self._held = False
         self._sent: geometry_msgs.msg.Twist | None = None
         self._taken = asyncio.Event()
         self._controller: rclpy.client.Client | None = None
@@ -416,16 +440,19 @@ class PlannerEdgeNode(ArenaMixinNode):
 
         caps: dict = init_ack.capabilities if isinstance(init_ack.capabilities, dict) else {}
         self._heartbeat_period_s = float(caps.get("heartbeat_period_s", 0.0))
+        self._proc.record_tree()
 
         self._io_stop.clear()
         self._io_thread = threading.Thread(target=self._io_loop, name="planner-io", daemon=True)
         self._io_thread.start()
 
     async def teardown(self) -> None:
+        leaving = False
         if self._control_push is not None and self._dead is None:
             try:
                 self._control_push.send_frame(encode_frame(Shutdown()))
                 bye = await self._await_bye(0.5)
+                leaving = isinstance(bye, Bye)
                 if bye is not None and not isinstance(bye, Bye):
                     self.get_logger().warning(f"expected bye, got {bye!r}")
             except Exception as exc:
@@ -437,7 +464,10 @@ class PlannerEdgeNode(ArenaMixinNode):
 
         rc: int = 0
         if self._proc is not None:
-            rc = self._proc.stop()
+            exited = not self._proc.is_alive()
+            rc = await asyncio.to_thread(self._proc.stop, leaving=leaving)
+            if not exited:
+                rc = 0
 
         for sock in (self._data_push, self._data_pull, self._control_push, self._control_pull):
             if sock is not None:
@@ -453,7 +483,8 @@ class PlannerEdgeNode(ArenaMixinNode):
         """The planner's reply to Shutdown, read through the I/O thread while it owns control_pull."""
         if self._io_thread is not None and self._io_thread.is_alive():
             with contextlib.suppress(TimeoutError):
-                return await asyncio.wait_for(self._ack_queue.get(), timeout=timeout_s)
+                frame = await asyncio.wait_for(self._ack_queue.get(), timeout=timeout_s)
+                return None if isinstance(frame, _PlannerDiedError) else frame
             return None
         if self._control_pull is not None and self._control_pull.poll(round(timeout_s * 1000)):
             return decode_frame(self._control_pull.recv_frame())
@@ -465,10 +496,16 @@ class PlannerEdgeNode(ArenaMixinNode):
 
     def _io_loop(self) -> None:
         """Dedicated I/O thread: routes data_pull to action_queue, control_pull to ack_queue.
-        Heartbeats arrive on control_pull and update last-seen."""
+        Heartbeats arrive on control_pull and update last-seen.
+        A planner that owes a reply and shows no activity is dead."""
+        assert self._proc is not None
         loop = self.event_loop
+        watch = ActivityWatch(self._proc.pid)
+        watched = self._requests
+        next_look = time.monotonic() + _LOOK_PERIOD_S
         while not self._io_stop.is_set():
             if self._data_pull is not None and self._data_pull.poll(timeout_ms=10):
+                watch.restart()
                 try:
                     frame = decode_frame(self._data_pull.recv_frame())
                     if isinstance(frame, Action):
@@ -481,6 +518,7 @@ class PlannerEdgeNode(ArenaMixinNode):
                     self.get_logger().error(f"IO thread data decode error: {exc}")
 
             if self._control_pull is not None and self._control_pull.poll(timeout_ms=0):
+                watch.restart()
                 try:
                     frame = decode_frame(self._control_pull.recv_frame())
                     if isinstance(frame, Heartbeat):
@@ -490,17 +528,30 @@ class PlannerEdgeNode(ArenaMixinNode):
                 except Exception as exc:
                     self.get_logger().error(f"IO thread control decode error: {exc}")
 
-            if not self._proc or not self._proc.is_alive():
-                rc = self._proc.returncode if self._proc else None
-                self._mark_dead(f"planner process exited (returncode={rc})")
+            if not self._proc.is_alive():
+                self._mark_dead(f"planner process exited (returncode={self._proc.returncode})")
                 break
+
+            if self._requests != watched:
+                watched = self._requests
+                watch.restart()
+                next_look = time.monotonic() + _LOOK_PERIOD_S
+            elif watched and time.monotonic() >= next_look:
+                if watch.look() >= _FROZEN_LOOKS:
+                    self._mark_dead(
+                        f"planner process frozen: no {', '.join(what for _, what in watched)}, "
+                        f"{watch.idle_looks} looks without activity at pids {watch}"
+                    )
+                    break
+                next_look = time.monotonic() + _LOOK_PERIOD_S
 
     def _mark_dead(self, reason: str) -> None:
         if self._dead is not None:
             return
         self._dead = reason
         self.get_logger().error(reason)
-        self.event_loop.call_soon_threadsafe(self._action_queue.put_nowait, _PlannerDiedError(reason))
+        for queue in (self._action_queue, self._ack_queue):
+            self.event_loop.call_soon_threadsafe(queue.put_nowait, _PlannerDiedError(reason))
 
     # ------------------------------------------------------------------
     # Per-tick main loop
@@ -537,6 +588,10 @@ class PlannerEdgeNode(ArenaMixinNode):
                     async with self._turn:
                         if resets != self._resets:
                             continue
+                        if self._held:
+                            self._beat.pulse(stamp=t.to_msg())
+                            pulsed_at = loop.time()
+                            continue
                         try:
                             features = self._filter_wire_features(self._obs_manager.collect(t.to_nanoseconds()))
                         except StaleCrowdError as exc:
@@ -564,7 +619,8 @@ class PlannerEdgeNode(ArenaMixinNode):
                         except BridgeError as exc:
                             self._mark_dead(str(exc))
 
-                        frame = await self._await_action()
+                        with self._owed("action"):
+                            frame = await self._await_action()
                         timing["action"] += loop.time() - collected_at
                         if isinstance(frame, Action):
                             if frame.seq > self._seq:
@@ -640,9 +696,14 @@ class PlannerEdgeNode(ArenaMixinNode):
             await asyncio.sleep(_INPUT_POLL_S)
         return True
 
+    def hold_ticks(self) -> None:
+        """Let the ticks pass without a planner step until `restart_ticks`."""
+        self._held = True
+
     async def restart_ticks(self, t: Time) -> None:
         """Count the ticks from the sim time `t` and drop the one under way, as a reset at `t` does."""
         async with self._turn:
+            self._held = False
             self._resets += 1
             self._aligned = False
             if self._ticks is not None and self._beat is not None:
@@ -798,7 +859,8 @@ class PlannerEdgeNode(ArenaMixinNode):
         self._driving = False
         self._stop_execution()
         self._send_control(Cancel())
-        frame = await self._drain_until(CancelAck)
+        with self._owed("cancel reply"):
+            frame = await self._drain_until(CancelAck)
         if not isinstance(frame, CancelAck):
             raise ProtocolError(f"expected cancel_ack, got {frame!r}")
 
@@ -816,7 +878,8 @@ class PlannerEdgeNode(ArenaMixinNode):
             if self._obs_manager is not None:
                 self._obs_manager.reset()
             self._send_control(Reset(episode_id=episode_id, initial_state=initial_state, seed=seed))
-            frame = await self._drain_until(ResetAck)
+            with self._owed("reset reply"):
+                frame = await self._drain_until(ResetAck)
             if not isinstance(frame, ResetAck):
                 raise ProtocolError(f"expected reset_ack, got {frame!r}")
             self._signal = ""
@@ -853,6 +916,16 @@ class PlannerEdgeNode(ArenaMixinNode):
                 )
         return out
 
+    @contextlib.contextmanager
+    def _owed(self, what: str) -> typing.Iterator[None]:
+        """Watch the planner's activity while it owes the reply `what`."""
+        request = (next(self._request_ids), what)
+        self._requests = (*self._requests, request)
+        try:
+            yield
+        finally:
+            self._requests = tuple(other for other in self._requests if other != request)
+
     def _patience(self, what: str) -> _Patience:
         return _Patience(self.event_loop, self.get_logger(), what, self._deadline_s)
 
@@ -867,6 +940,8 @@ class PlannerEdgeNode(ArenaMixinNode):
                     raise _PlannerDiedError(self._dead) from None
                 patience.check()
                 continue
+            if isinstance(frame, _PlannerDiedError):
+                raise frame
             if isinstance(frame, target):
                 return frame
             self.get_logger().warning(f"discarding unexpected frame while waiting for {target.__name__}: {frame!r}")

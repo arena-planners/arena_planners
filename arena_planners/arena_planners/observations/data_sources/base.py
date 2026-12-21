@@ -13,6 +13,7 @@ from abc import ABC, abstractmethod
 from collections import deque
 from typing import Any, Generic, TypeVar, cast
 
+from builtin_interfaces.msg import Time as TimeMsg
 from rclpy.clock import Clock, ClockType
 from rclpy.qos import QoSProfile
 from rclpy.time import Time
@@ -71,13 +72,16 @@ class Collector(Generic[RosMessageType, ProcessedDataType], DataSource):  # noqa
         up_to_date_required: bool = False,
         period_s: float | None = None,
         lag_s: float = 0.0,
+        refusals: str = "",
         **kwargs: Any,
     ):
         super().__init__(name, **kwargs)
         self.topic = topic
+        self.refusals = refusals
         self._period_s = period_s if period_s is not None else self.period_s
         self._missed = 0
         self._absent = False
+        self._refused = False
         self._lag_ns = round(lag_s * 1e9)
         self._grid: SampleGrid | SampleChain | None = None
         self._last_ns: int | None = None
@@ -118,6 +122,14 @@ class Collector(Generic[RosMessageType, ProcessedDataType], DataSource):  # noqa
             self._timestamp = self._clock.now() if self._clock else None
             self.update_count += 1
 
+    def refused(self, stamp: TimeMsg) -> None:
+        """Take word that the sample due at `stamp` has no content, the last one stays in force."""
+        with self._lock:
+            if self._grid is not None:
+                self._grid.observe(stamp.sec * 10**9 + stamp.nanosec)
+            self._refused = True
+            self._missed = 0
+
     @property
     def stale(self) -> bool:
         return self._stale
@@ -126,6 +138,7 @@ class Collector(Generic[RosMessageType, ProcessedDataType], DataSource):  # noqa
     def stale(self, value: bool) -> None:
         with self._lock:
             self._stale = bool(value)
+            self._refused = False
             if self._stale:
                 self._history.clear()
 
@@ -141,7 +154,7 @@ class Collector(Generic[RosMessageType, ProcessedDataType], DataSource):  # noqa
     def owed(self, now_ns: int) -> bool | None:
         """Whether the sample a tick at `now_ns` takes is still under way, None when unknown."""
         with self._lock:
-            if self._stale:
+            if self._stale and not self._refused:
                 return (self._grid is not None or self.strict) and not self._absent
             limit = now_ns - self._lag_ns - (1_000_000 if self.strict else 0)
             return False if self._grid is None else self._grid.owed(limit)
