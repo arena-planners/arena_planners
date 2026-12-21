@@ -9,6 +9,8 @@ import geometry_msgs.msg as geometry_msgs
 import nav_msgs.msg as nav_msgs
 import numpy as np
 import sensor_msgs.msg as sensor_msgs
+import visualization_msgs.msg as visualization_msgs
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 
 from ..utils.costmap import CostmapGrid
 from ..utils.pose import Pose2DType, pose3d_to_pose2d
@@ -21,6 +23,7 @@ from ..utils.types import (
     Pose2D,
     RobotState,
     RobotVelocity,
+    WallSegments,
 )
 from .base import Collector
 
@@ -279,3 +282,42 @@ class CompressedImageCollector(Collector[sensor_msgs.CompressedImage, ImageData]
         arr = _apply_resize(arr, self._output_size)
         arr = _apply_normalize(arr, self._normalize)
         return arr
+
+
+_OPEN_DOOR_RGB = (0.2, 0.8, 0.3)
+
+
+def _door_segment(corners: np.ndarray) -> np.ndarray:
+    """Long axis of a door quad `(4, 2)`: the segment between the midpoints of its two short edges."""
+    a, b, c, d = corners
+    if np.linalg.norm(b - a) >= np.linalg.norm(c - b):
+        return np.concatenate(((a + d) / 2, (b + c) / 2))
+    return np.concatenate(((a + b) / 2, (c + d) / 2))
+
+
+class WallSegmentsCollector(Collector[visualization_msgs.MarkerArray, WallSegments]):
+    """The env's `world_markers` as (N, 4) segments in `map`: every wall, plus each door that is not open."""
+
+    simulation_scoped = True
+    stamped = False
+
+    def __init__(self, name: str, topic: str, **kwargs) -> None:
+        super().__init__(name, topic, **kwargs)
+        self.set_qos_profile(
+            QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL, reliability=ReliabilityPolicy.RELIABLE)
+        )
+
+    def _preprocess(self, msg: visualization_msgs.MarkerArray) -> WallSegments:
+        segments: list[np.ndarray] = []
+        for marker in msg.markers:
+            points = np.array([(p.x, p.y) for p in marker.points], dtype=np.float32).reshape(-1, 2)
+            if marker.ns == "walls" and marker.type == visualization_msgs.Marker.LINE_LIST:
+                segments.extend(points[: len(points) // 2 * 2].reshape(-1, 4))
+            elif marker.ns == "doors" and marker.type == visualization_msgs.Marker.TRIANGLE_LIST:
+                for index in range(len(points) // 6):
+                    color = marker.colors[6 * index] if len(marker.colors) > 6 * index else marker.color
+                    if np.allclose((color.r, color.g, color.b), _OPEN_DOOR_RGB, atol=0.05):
+                        continue
+                    quad = points[6 * index : 6 * index + 6]
+                    segments.append(_door_segment(quad[[0, 1, 2, 5]]))
+        return np.array(segments, dtype=np.float32).reshape(-1, 4)

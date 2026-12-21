@@ -122,6 +122,24 @@ def test_clear_lookahead_samples_the_chord_at_five_centimeters():
     assert calls[-1] == pytest.approx((1.0, 0.0))
 
 
+def test_clear_lookahead_beyond_the_path_checks_one_chord_to_its_end():
+    calls: list[tuple[float, float]] = []
+
+    def is_clear(x: float, y: float) -> bool:
+        calls.append((x, y))
+        return True
+
+    carrot = lookahead_clear_on_path(_path((0.0, 0.0), (10.0, 0.0)), np.array([0.0, 0.0]), 1000.0, is_clear)
+    assert carrot == pytest.approx((10.0, 0.0))
+    assert len(calls) == 200
+
+
+def test_clear_lookahead_beyond_the_path_takes_the_furthest_visible_point():
+    path = _path((0.0, 0.0), (4.0, 0.0), (4.0, 4.0))
+    carrot = lookahead_clear_on_path(path, np.array([0.0, 0.0]), 1000.0, lambda x, y: y < 1.0)
+    assert carrot == pytest.approx((4.0, 0.8))
+
+
 def test_world_to_robot_frame_identity_pose_is_a_translation():
     assert world_to_robot_frame((3.0, 4.0), np.array([1.0, 1.0, 0.0])) == pytest.approx((2.0, 3.0))
 

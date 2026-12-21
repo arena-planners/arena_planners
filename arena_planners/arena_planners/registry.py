@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import configparser
+import warnings
 from pathlib import Path
 
 _SDK = "arena_planners"
@@ -89,3 +90,29 @@ def planner_dir(name: str, root: Path) -> Path | None:
     if (local / _MARKER).is_file():
         return local
     return None
+
+
+def aliases(root: Path) -> dict[str, str]:
+    """Alias -> planner name from the `aliases:` lists of the planner.yaml files present."""
+    import yaml  # noqa: PLC0415
+
+    out: dict[str, str] = {}
+    for name in all_planners(root):
+        pdir = planner_dir(name, root)
+        manifest = pdir / "planner.yaml" if pdir is not None else None
+        if manifest is None or not manifest.is_file():
+            continue
+        for alias in (yaml.safe_load(manifest.read_text()) or {}).get("aliases") or []:
+            out[str(alias)] = name
+    return out
+
+
+def canonical(name: str, root: Path) -> str:
+    """The planner `name` stands for: itself when registered, else the planner listing it under `aliases:`."""
+    if name in all_planners(root):
+        return name
+    target = aliases(root).get(name)
+    if target is None:
+        return name
+    warnings.warn(f"planner '{name}' is an alias of '{target}', using {target}", UserWarning, stacklevel=2)
+    return target

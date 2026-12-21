@@ -31,6 +31,7 @@ from .data_sources.collectors import (
     PathCollector,
     PoseStampedCollector,
     TwistCollector,
+    WallSegmentsCollector,
 )
 from .data_sources.subgoal import SubgoalGenerator
 from .data_sources.tf import RobotPoseTFGenerator
@@ -45,6 +46,7 @@ _TYPE_REGISTRY: dict[str, type[DataSource]] = {
     "geometry_msgs/PoseStamped": PoseStampedCollector,
     "geometry_msgs/Twist": TwistCollector,
     "arena_people_msgs/PedestrianFrame": ArenaPedestrianCollector,
+    "visualization_msgs/MarkerArray": WallSegmentsCollector,
     "RobotPoseTFGenerator": RobotPoseTFGenerator,
     "SubgoalGenerator": SubgoalGenerator,
 }
@@ -67,7 +69,7 @@ class Pipeline:
             self._collectors[name] = source
             base_ns = self._sim_ns if source.simulation_scoped else self._ns
             topic = source.topic if source.topic.startswith("/") or not self._ns else str(base_ns(source.topic))
-            qos_value = qos if qos is not None else 10
+            qos_value = qos if qos is not None else source.qos_profile or 10
             self._sub_handles.append(
                 self._node.create_subscription(source.message_type, topic, source.update, qos_value)
             )
