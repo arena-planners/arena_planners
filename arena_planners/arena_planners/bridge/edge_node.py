@@ -27,6 +27,7 @@ from rcl_interfaces.msg import ParameterType
 from rcl_interfaces.srv import GetParameters
 from rclpy.impl.rcutils_logger import RcutilsLogger
 
+from ..observations.data_sources.collectors import StaleCrowdError
 from .chunk import (
     CHUNK_TYPES,
     ChunkConfig,
@@ -536,7 +537,13 @@ class PlannerEdgeNode(ArenaMixinNode):
                     async with self._turn:
                         if resets != self._resets:
                             continue
-                        features = self._filter_wire_features(self._obs_manager.collect(t.to_nanoseconds()))
+                        try:
+                            features = self._filter_wire_features(self._obs_manager.collect(t.to_nanoseconds()))
+                        except StaleCrowdError as exc:
+                            self._lose_input(exc)
+                            self._beat.pulse(stamp=t.to_msg())
+                            pulsed_at = loop.time()
+                            continue
                         if self._execution is not None and self._advance_execution(features, t.to_seconds()):
                             await self._await_taken()
                             self._beat.pulse(stamp=t.to_msg())
@@ -654,6 +661,13 @@ class PlannerEdgeNode(ArenaMixinNode):
         self._ticks.restart(start)
         self._beat.pulse(stamp=start.to_msg())
         return True
+
+    def _lose_input(self, exc: StaleCrowdError) -> None:
+        """Stop the robot on an input gone stale, and count it lost so the episode fails with its reason."""
+        if exc.source not in self.lost_inputs:
+            self.get_logger().error(f"{exc}, stopping the robot")
+            self._stop_execution()
+        self.lost_inputs |= {exc.source}
 
     async def _await_inputs(self, now_ns: int) -> None:
         """Wait for the samples of this tick, at most `_INPUT_TIMEOUT_S` of wall time, longer on an episode's first."""

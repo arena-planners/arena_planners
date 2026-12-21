@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import arena_people_msgs.msg as arena_people_msgs
 import geometry_msgs.msg as geometry_msgs
 import nav_msgs.msg as nav_msgs
@@ -154,10 +156,19 @@ class OccupancyGridCollector(Collector[nav_msgs.OccupancyGrid, CostmapGrid]):
         )
 
 
+class StaleCrowdError(RuntimeError):
+    """The last crowd a planner would see is older than its collector allows."""
+
+    def __init__(self, source: str, message: str) -> None:
+        super().__init__(message)
+        self.source = source
+
+
 class ArenaPedestrianCollector(Collector[arena_people_msgs.PedestrianFrame, ArenaPedestrianDetections]):
-    """Flattens arena_people_msgs/PedestrianFrame to (N, 5) ndarray: [id, x, y, vx, vy]."""
+    """Flattens arena_people_msgs/PedestrianFrame to (N, 5) ndarray: [id, x, y, vx, vy], never over `timeout` old."""
 
     simulation_scoped = True  # arena_peds is published at the env (simulation) namespace, not the robot's
+    timeout = 0.5
 
     def _preprocess(self, msg: arena_people_msgs.PedestrianFrame) -> ArenaPedestrianDetections:
         n = len(msg.id)
@@ -167,6 +178,37 @@ class ArenaPedestrianCollector(Collector[arena_people_msgs.PedestrianFrame, Aren
             out[:, 1:3] = np.frombuffer(msg.position, dtype=np.float64).reshape(n, 3)[:, :2]
             out[:, 3:5] = np.frombuffer(msg.linear, dtype=np.float64).reshape(n, 3)[:, :2]
         return out
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._tick_ns: int | None = None
+
+    def select(self, now_ns: int) -> None:
+        self._tick_ns = now_ns
+        super().select(now_ns)
+
+    def get_observation(self, *args: object, **kwargs: object) -> ArenaPedestrianDetections | None:
+        crowd = super().get_observation(*args, **kwargs)
+        tick_ns, self._tick_ns = self._tick_ns, None
+        if crowd is None or tick_ns is None or self._latest_msg is None:
+            return crowd
+        stamp = self._latest_msg.header.stamp
+        age = (tick_ns - stamp.sec * 10**9 - stamp.nanosec) / 1e9
+        if age > self.timeout:
+            raise StaleCrowdError(
+                self.name,
+                f"the crowd on {self.topic} is {age:.2f} sim s old, over its {self.timeout:g} s timeout: "
+                "its publisher stopped",
+            )
+        return crowd
+        stamp = self._latest_msg.header.stamp
+        age = (self._node.get_clock().now().nanoseconds - stamp.sec * 10**9 - stamp.nanosec) / 1e9
+        if age > self.timeout:
+            raise StaleCrowdError(
+                f"the crowd on {self.topic} is {age:.2f} sim s old, over its {self.timeout:g} s timeout: "
+                "its publisher stopped"
+            )
+        return crowd
 
 
 class ImageCollector(Collector[sensor_msgs.Image, ImageData]):
