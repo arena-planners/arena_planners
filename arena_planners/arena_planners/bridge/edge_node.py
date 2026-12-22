@@ -71,6 +71,7 @@ from .protocol import (
     encode_frame,
 )
 from .transport import (
+    EDGE_PID_ENV,
     TransportSet,
     ZmqPullTransport,
     ZmqPushTransport,
@@ -170,6 +171,7 @@ class PlannerProcess:
         for key, value in _PLANNER_THREAD_ENV.items():
             env.setdefault(key, value)
         env.update(env_from_endpoints(self._endpoints))
+        env[EDGE_PID_ENV] = str(os.getpid())
         env.update(self._extra_env)
         self._proc = subprocess.Popen(
             self._command,

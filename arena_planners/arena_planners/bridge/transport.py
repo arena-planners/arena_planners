@@ -190,6 +190,8 @@ _ENV_VARS = (
     "ARENA_PLANNER_CTRL_ACK_ENDPOINT",
 )
 
+EDGE_PID_ENV = "ARENA_PLANNER_EDGE_PID"
+
 
 def endpoints_from_env() -> tuple[str, str, str, str]:
     """Read all four endpoints (obs, action, control, ctrl_ack) from env vars."""

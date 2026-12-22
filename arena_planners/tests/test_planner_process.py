@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import signal
+import subprocess
 import sys
 import time
 
@@ -11,7 +12,7 @@ import pytest
 
 from arena_planners.bridge.activity import is_running, process_tree
 from arena_planners.bridge.edge_node import PlannerProcess
-from arena_planners.bridge.transport import generate_transport_set
+from arena_planners.bridge.transport import EDGE_PID_ENV, generate_transport_set
 
 
 def _make_process(command: list[str]) -> PlannerProcess:
@@ -166,3 +167,58 @@ def test_stop_ends_a_frozen_planner_behind_its_launcher():
     proc.stop(grace_seconds=0.5)
     assert len(tree) == 2
     assert not any(map(is_running, tree))
+
+
+_EDGE = """
+import sys, time
+from arena_planners.bridge.edge_node import PlannerProcess
+from arena_planners.bridge.transport import generate_transport_set
+launcher = "import subprocess, sys; subprocess.call([sys.executable, '-c', sys.argv[1]])"
+planner = (
+    "import pathlib; from arena_planners.sdk import PlannerSDK; "
+    "sdk = PlannerSDK({'action_type': 'differential_drive'}); "
+    f"pathlib.Path({sys.argv[1]!r}).touch(); "
+    "sdk.run(lambda obs: [0.0, 0.0])"
+)
+proc = PlannerProcess([sys.executable, "-c", launcher, planner], generate_transport_set("ipc"))
+proc.start()
+print(proc.pid, flush=True)
+time.sleep(120)
+"""
+
+
+def test_a_frozen_planner_dies_with_its_edge(tmp_path):
+    ready = tmp_path / "ready"
+    edge = subprocess.Popen([sys.executable, "-c", _EDGE, str(ready)], stdout=subprocess.PIPE, text=True)
+    tree = []
+    try:
+        assert edge.stdout is not None
+        launcher = int(edge.stdout.readline())
+        deadline = time.monotonic() + 60.0
+        while not ready.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        tree = process_tree(launcher)
+        assert ready.exists() and len(tree) == 2
+        os.kill(tree[-1].pid, signal.SIGSTOP)
+        edge.kill()
+        edge.wait()
+        deadline = time.monotonic() + 10.0
+        while any(map(is_running, tree)) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert not any(map(is_running, tree))
+    finally:
+        edge.kill()
+        for process in filter(is_running, tree):
+            os.kill(process.pid, signal.SIGKILL)
+
+
+def test_a_planner_whose_edge_is_gone_exits_at_start():
+    gone = subprocess.Popen(["true"])
+    gone.wait()
+    script = "from arena_planners.sdk import PlannerSDK; PlannerSDK({'action_type': 'differential_drive'})"
+    planner = subprocess.run(
+        [sys.executable, "-c", script],
+        env={**os.environ, EDGE_PID_ENV: str(gone.pid)},
+        timeout=60,
+    )
+    assert planner.returncode == 1
