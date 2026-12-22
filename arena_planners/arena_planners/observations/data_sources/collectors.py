@@ -70,15 +70,21 @@ def _apply_normalize(arr: np.ndarray, mode: str | None) -> np.ndarray:
 
 
 class LaserScanCollector(Collector[sensor_msgs.LaserScan, LidarRanges]):
-    """Emits the canonical scan (see utils.scan), at `canonical_beams` or the message's own count."""
+    """The canonical scan at `canonical_beams` or the message's own count, `mount` applied unless in its base frame."""
 
-    def __init__(self, name: str, topic: str, canonical_beams: int | None = None, **kwargs) -> None:
+    def __init__(
+        self, name: str, topic: str, canonical_beams: int | None = None, mount: dict | None = None, **kwargs
+    ) -> None:
         if canonical_beams is not None and (not isinstance(canonical_beams, int) or canonical_beams <= 0):
             raise ValueError(f"{name}: canonical_beams must be a positive int, got {canonical_beams!r}")
         self._canonical_beams = canonical_beams
+        self._mount = mount
         super().__init__(name, topic, **kwargs)
 
     def _preprocess(self, msg: sensor_msgs.LaserScan) -> LidarRanges:
+        mount = self._mount
+        if mount is not None and msg.header.frame_id.rsplit("/", 1)[-1] == mount["base"]:
+            mount = None
         return canonical_scan(
             msg.ranges,
             float(msg.angle_min),
@@ -86,6 +92,10 @@ class LaserScanCollector(Collector[sensor_msgs.LaserScan, LidarRanges]):
             float(msg.range_min),
             float(msg.range_max),
             self._canonical_beams or len(msg.ranges),
+            yaw=0.0 if mount is None else float(mount["yaw"]),
+            flipped=mount is not None and bool(mount["flipped"]),
+            x=0.0 if mount is None else float(mount["x"]),
+            y=0.0 if mount is None else float(mount["y"]),
         )
 
 
