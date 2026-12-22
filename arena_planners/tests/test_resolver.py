@@ -57,6 +57,11 @@ _GITMODULES_WITH_UNCLONED = """\
 """
 
 
+@pytest.fixture(autouse=True)
+def _no_agents_dir_override(monkeypatch):
+    monkeypatch.delenv("ROSNAV_AGENTS_DIR", raising=False)
+
+
 def _make_workspace(tmp_path, *, install_drlvo: bool = True) -> None:
     (tmp_path / "arena_planners").mkdir(parents=True)
     (tmp_path / "arena_planners" / ".gitmodules").write_text(_GITMODULES)
@@ -88,6 +93,22 @@ def ws_collision(tmp_path):
     collision_agent.mkdir(parents=True)
     (collision_agent / "best_model.zip").write_bytes(b"")
     return tmp_path
+
+
+def test_an_agent_with_only_a_last_model_is_listed_and_one_without_a_checkpoint_is_not(ws):
+    (ws / "arena_training" / "agents" / "unfinished").mkdir()
+    (ws / "arena_training" / "agents" / "unfinished" / "last_model.zip").write_bytes(b"")
+    (ws / "arena_training" / "agents" / "config_only").mkdir()
+    (ws / "arena_training" / "agents" / "config_only" / "training_config.yaml").write_text("")
+    assert list_available(workspace_root=ws)["rosnav_rl"] == ["jackal_drl_v1", "unfinished"]
+
+
+def test_rosnav_agents_dir_replaces_the_workspace_agents(ws, tmp_path_factory, monkeypatch):
+    agents = tmp_path_factory.mktemp("agents")
+    (agents / "elsewhere").mkdir()
+    (agents / "elsewhere" / "best_model.zip").write_bytes(b"")
+    monkeypatch.setenv("ROSNAV_AGENTS_DIR", str(agents))
+    assert list_available(workspace_root=ws)["rosnav_rl"] == ["elsewhere"]
 
 
 def test_resolve_registry(ws):

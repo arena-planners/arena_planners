@@ -137,11 +137,22 @@ def _registry_paths(workspace_root: Path) -> dict[str, list[str]]:
     return registry.submodule_paths(workspace_root)
 
 
+_AGENT_CHECKPOINTS = ("best_model.zip", "last_model.zip")
+
+
+def _agents_dir(workspace_root: Path) -> Path:
+    """ROSNAV_AGENTS_DIR, else the workspace's arena_training/agents."""
+    configured = os.environ.get("ROSNAV_AGENTS_DIR")
+    return Path(configured).expanduser() if configured else workspace_root / "arena_training" / "agents"
+
+
 def _rosnav_rl_names(workspace_root: Path) -> list[str]:
-    agents_dir = workspace_root / "arena_training" / "agents"
+    agents_dir = _agents_dir(workspace_root)
     if not agents_dir.is_dir():
         return []
-    return sorted(d.name for d in agents_dir.iterdir() if d.is_dir() and (d / "best_model.zip").is_file())
+    return sorted(
+        d.name for d in agents_dir.iterdir() if d.is_dir() and any((d / name).is_file() for name in _AGENT_CHECKPOINTS)
+    )
 
 
 def _debug_enabled() -> bool:
