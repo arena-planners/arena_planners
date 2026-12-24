@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import functools
+from collections import deque
+
 import numpy as np
 import rclpy
-import rclpy.duration
 import rclpy.time
 import tf2_ros
 from arena_people_msgs.msg import PedestrianFrame
@@ -12,6 +14,7 @@ from arena_rclpy_mixins.params import Param, ParamGroup, Range
 from arena_rclpy_mixins.spin import spin_node
 from geometry_msgs.msg import PointStamped, TransformStamped
 from rclpy.node import Node
+from rclpy.task import Future
 from std_msgs.msg import ColorRGBA
 from tf2_geometry_msgs import do_transform_point
 from vision_msgs.msg import Detection3DArray
@@ -20,6 +23,7 @@ from visualization_msgs.msg import Marker, MarkerArray
 from arena_planners.people_tracker import PeopleTracker, TrackedPerson
 
 PERSON_HEIGHT = 1.8  # m, height of the rviz cylinder drawn for each perceived person
+MAX_WAITING = 10  # scans waiting for their transform
 
 
 class PerceptionParams(ParamGroup):
@@ -139,22 +143,31 @@ class PerceptionNode(Node):
         self.tf_listener = tf2_ros.TransformListener(self.tf_buffer, self)
         self.publisher = self.create_publisher(PedestrianFrame, params.OUTPUT_TOPIC.value, 10)
         self.marker_publisher = self.create_publisher(MarkerArray, params.OUTPUT_TOPIC.value + "/markers", 10)
+        self.waiting: deque[Future] = deque()
         self.create_subscription(Detection3DArray, params.DETECTIONS_TOPIC.value, self.on_detections, 10)
 
     def on_detections(self, detections: Detection3DArray) -> None:
-        try:
-            transform = self.tf_buffer.lookup_transform(
-                self.target_frame,
-                detections.header.frame_id,
-                rclpy.time.Time.from_msg(detections.header.stamp),  # where the lidar was when it scanned
-                timeout=rclpy.duration.Duration(seconds=0.1),
+        """Publish the scan's people once the transform at its stamp is there."""
+        ready = self.tf_buffer.wait_for_transform_async(
+            self.target_frame, detections.header.frame_id, rclpy.time.Time.from_msg(detections.header.stamp)
+        )
+        self.waiting.append(ready)
+        if len(self.waiting) > MAX_WAITING:
+            self.waiting.popleft().cancel()
+            self.get_logger().warn(
+                f"perception: no transform from {detections.header.frame_id} to {self.target_frame} for a scan",
+                throttle_duration_sec=5.0,
             )
-        except tf2_ros.TransformException as exc:
-            self.get_logger().warn(f"perception: no transform for this scan: {exc}", throttle_duration_sec=5.0)
+        ready.add_done_callback(functools.partial(self.on_transform, detections))
+
+    def on_transform(self, detections: Detection3DArray, ready: Future) -> None:
+        if ready.cancelled():
             return
+        self.waiting.remove(ready)
+        stamp = rclpy.time.Time.from_msg(detections.header.stamp)
+        transform = self.tf_buffer.lookup_transform(self.target_frame, detections.header.frame_id, stamp)
         points, scores = detections_to_map_points(detections, transform)
-        stamp = detections.header.stamp.sec + detections.header.stamp.nanosec * 1e-9
-        people = self.tracker.update(points, scores, stamp)
+        people = self.tracker.update(points, scores, stamp.nanoseconds * 1e-9)
         frame = people_to_frame(people, detections, transform.header.frame_id, self.radius)
         self.publisher.publish(frame)
         self.marker_publisher.publish(frame_to_markers(frame))
