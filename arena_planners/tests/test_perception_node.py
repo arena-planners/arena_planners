@@ -7,6 +7,7 @@ import math
 import pytest
 
 pytest.importorskip("vision_msgs")
+pytest.importorskip("trackers")
 
 from geometry_msgs.msg import TransformStamped
 from vision_msgs.msg import Detection3D, Detection3DArray, ObjectHypothesisWithPose
