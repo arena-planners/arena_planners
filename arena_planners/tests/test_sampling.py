@@ -41,5 +41,23 @@ def test_a_sample_off_the_grid_starts_over() -> None:
     assert grid.owed(12 * STEP) is True
 
 
+def test_a_stamp_between_sim_steps_counts_as_the_step_after_it() -> None:
+    step = 20_000_000
+    grid = SampleGrid(step, step)
+    grid.observe(1_750_000_000)
+    for stamp in range(1_760_000_000, 8_180_000_000, step):
+        grid.observe(stamp)
+        assert grid.owed(stamp) is False
+        assert grid.owed(stamp + step) is True
+
+
+def test_samples_stamped_a_lag_off_the_steps_behind_the_clock_are_never_owed_once_in() -> None:
+    lag = 100_000_000
+    grid = SampleGrid(STEP, STEP)
+    for clock in range(10 * STEP, 400 * STEP, STEP):
+        grid.observe(clock - lag)
+        assert grid.owed(clock - lag) is False
+
+
 def test_nothing_is_known_without_a_sample() -> None:
     assert SampleGrid(STEP, STEP).owed(0) is None

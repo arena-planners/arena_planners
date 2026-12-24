@@ -20,7 +20,8 @@ class SampleGrid:
         self._base = None
 
     def observe(self, stamp_ns: int) -> None:
-        """Narrow the offset of the grid by a sample, starting over at one that does not fit."""
+        """Narrow the offset by a sample taken at its first sim step, starting over at one that does not fit."""
+        stamp_ns = self._on_step(stamp_ns)
         if self._base is not None:
             count = round((stamp_ns - self._base) / self._period)
             offset = stamp_ns - self._base - count * self._period
@@ -35,12 +36,17 @@ class SampleGrid:
         """Whether a sample after the last one is stamped up to `now_ns`, None when the stamps leave it open."""
         if self._base is None:
             return None
+        now_ns = self._on_step(now_ns)
         point = self._base + (self._count + 1) * self._period
         if point + self._high <= now_ns + _EPS_NS:
             return True
         if point + self._low >= now_ns - _EPS_NS:
             return False
         return None
+
+    def _on_step(self, stamp_ns: int) -> int:
+        """The first sim step at or after `stamp_ns`."""
+        return -(-stamp_ns // self._step) * self._step
 
 
 class SampleChain:
