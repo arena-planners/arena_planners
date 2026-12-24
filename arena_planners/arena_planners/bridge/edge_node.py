@@ -584,6 +584,10 @@ class PlannerEdgeNode(ArenaMixinNode):
                     tick_start = loop.time()
                     timing["sim"] += tick_start - pulsed_at
 
+                    if self._obs_manager.unborn(t.to_nanoseconds()):
+                        self._beat.pulse(stamp=t.to_msg())
+                        pulsed_at = loop.time()
+                        continue
                     await self._await_inputs(t.to_nanoseconds())
                     if not self._aligned and self._align(t):
                         pulsed_at = loop.time()

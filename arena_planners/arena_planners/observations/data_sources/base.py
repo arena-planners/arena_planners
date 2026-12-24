@@ -155,9 +155,20 @@ class Collector(Generic[RosMessageType, ProcessedDataType], DataSource):  # noqa
         """Whether the sample a tick at `now_ns` takes is still under way, None when unknown."""
         with self._lock:
             if self._stale and not self._refused:
+                if self._unborn(now_ns):
+                    return False
                 return (self._grid is not None or self.strict) and not self._absent
             limit = now_ns - self._lag_ns - (1_000_000 if self.strict else 0)
             return False if self._grid is None else self._grid.owed(limit)
+
+    def unborn(self, now_ns: int) -> bool:
+        """Whether no sample came since the last reset and the next is not due by a tick at `now_ns`."""
+        with self._lock:
+            return self._stale and not self._refused and self._unborn(now_ns)
+
+    def _unborn(self, now_ns: int) -> bool:
+        grid = self._grid
+        return isinstance(grid, SampleGrid) and not self._absent and grid.owed(now_ns - self._lag_ns) is False
 
     def beat_ns(self, now_ns: int, within_s: float) -> int | None:
         """The stamp of the sample a tick at `now_ns` takes, None for a source without a beat of up to `within_s`."""

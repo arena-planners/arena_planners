@@ -106,6 +106,10 @@ class Pipeline:
                 owed[source.name] = state is True
         return owed
 
+    def unborn(self, now_ns: int) -> list[str]:
+        """The sources without a sample since the last reset whose next is not due by a tick at `now_ns`."""
+        return [source.name for source in self._sources() if isinstance(source, Collector) and source.unborn(now_ns)]
+
     def beat_ns(self, now_ns: int, within_s: float) -> int | None:
         """The oldest sample stamp a tick at `now_ns` takes from sources of a beat up to `within_s`, if any."""
         stamps = (s.beat_ns(now_ns, within_s) for s in self._sources() if isinstance(s, Collector))

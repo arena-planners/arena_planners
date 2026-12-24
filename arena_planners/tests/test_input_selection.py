@@ -102,6 +102,27 @@ def test_the_scan_beat_survives_a_reset_and_names_the_next_scan_due() -> None:
     assert scan.beat(18 * STEP, 0.1) is None
 
 
+def test_after_a_reset_a_scan_not_yet_due_is_unborn_until_it_is_due_and_owed_until_it_comes() -> None:
+    scan = LaserScanCollector("laser_scan", "scan", period_s=6 * STEP_S)
+    scan.follow_steps(STEP_S)
+    assert (scan.unborn(0), scan.owed(0)) == (False, True)
+    for steps in (6, 12):
+        scan.update(_scan(steps))
+    scan.stale = True
+    assert (scan.unborn(15 * STEP), scan.owed(15 * STEP)) == (True, False)
+    assert (scan.unborn(18 * STEP), scan.owed(18 * STEP)) == (False, True)
+    scan.update(_scan(18))
+    assert (scan.unborn(19 * STEP), scan.owed(19 * STEP)) == (False, False)
+
+
+def test_a_plan_after_a_reset_is_never_unborn_and_is_waited_for() -> None:
+    plan = PathCollector("global_plan", "plan", period_s=1.0)
+    plan.follow_steps(STEP_S)
+    plan.update(_path(0, 1.0))
+    plan.stale = True
+    assert (plan.unborn(STEP), plan.owed(STEP)) == (False, True)
+
+
 def test_a_refused_plan_leaves_the_last_one_in_force_until_the_next_is_due() -> None:
     plan = PathCollector("global_plan", "plan", period_s=1.0, refusals="plan_refused")
     plan.follow_steps(STEP_S)
