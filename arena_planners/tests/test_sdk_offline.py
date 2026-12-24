@@ -5,7 +5,11 @@ from __future__ import annotations
 import math
 import os
 import random
+import signal
+import subprocess
+import sys
 import threading
+import time
 import uuid
 
 import numpy as np
@@ -542,3 +546,43 @@ def test_seeded_generators_repeat_their_draws() -> None:
 
 def test_a_reset_carries_its_seed() -> None:
     assert decode_frame(encode_frame(Reset(episode_id="a", seed=2**63 + 7))).seed == 2**63 + 7
+
+
+_SLOW_STEP_PLANNER = """
+import pathlib, sys, time
+from arena_planners.sdk import PlannerSDK
+
+def step(_features):
+    pathlib.Path(sys.argv[1]).touch()
+    time.sleep(60)
+    return [0.0, 0.0]
+
+PlannerSDK(manifest={"action_type": "differential_drive", "heartbeat_period_s": 0.0}).run(step)
+"""
+
+
+@pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM])
+def test_a_signal_during_a_step_ends_the_planner_cleanly(tmp_path, sig: signal.Signals) -> None:
+    edge = _edge_sockets(tmp_path)
+    stepping = tmp_path / "stepping"
+    planner = subprocess.Popen(
+        [sys.executable, "-c", _SLOW_STEP_PLANNER, str(stepping)], stderr=subprocess.PIPE, text=True
+    )
+    try:
+        edge["control"].send_frame(encode_frame(Init(protocol_version=PROTOCOL_VERSION)))
+        assert isinstance(_recv(edge["ctrl_ack"]), InitAck)
+        edge["control"].send_frame(encode_frame(Reset(episode_id="e1")))
+        assert isinstance(_recv(edge["ctrl_ack"]), ResetAck)
+        edge["obs"].send_frame(encode_frame(Obs(seq=1, features={})))
+        deadline = time.monotonic() + 30.0
+        while not stepping.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        planner.send_signal(sig)
+        _, stderr = planner.communicate(timeout=20.0)
+    finally:
+        planner.kill()
+        for transport in edge.values():
+            transport.close()
+    assert stepping.exists()
+    assert planner.returncode == 0
+    assert "Traceback" not in stderr
