@@ -27,7 +27,8 @@ class PeopleTracker:
 
     # Tracking in the map frame (not the sensor frame) so the robot driving does not look like people moving.
 
-    def __init__(self) -> None:
+    def __init__(self, predict_for: float = 0.1) -> None:
+        self.predict_for = predict_for
         self.last_stamp: float | None = None
         self.tracker = ByteTrackTracker(
             lost_track_buffer=30,  # 1 s: the library counts this in 30 fps frames and rescales by frame_rate
@@ -40,7 +41,7 @@ class PeopleTracker:
         )
 
     def update(self, points: np.ndarray, scores: np.ndarray, stamp: float) -> list[TrackedPerson]:
-        """Track the map points of the scan taken at stamp (s) and return the confirmed people."""
+        """Track one scan's map points taken at stamp (s), return the confirmed people, missed ones predicted."""
         if self.last_stamp is not None and stamp < self.last_stamp:
             self.tracker.reset()
         self.last_stamp = stamp
@@ -48,19 +49,18 @@ class PeopleTracker:
         boxes = np.hstack([points - half, points + half]).reshape(-1, 4)
         detections = sv.Detections(xyxy=boxes, confidence=scores, class_id=np.zeros(len(points), dtype=int))
         tracked = self.tracker.update(detections, timestamp=stamp)
-        if tracked.tracker_id is None:
-            return []
+        seen = {} if tracked.tracker_id is None else dict(zip(tracked.tracker_id.tolist(), tracked.xyxy, strict=True))
 
-        # The library's Kalman filter state per track: [x1, y1, x2, y2, vx1, vy1, vx2, vy2], velocities per step.
-        kalman = {track.tracker_id: track.state_estimator.kf.state.reshape(-1) for track in self.tracker.tracks}
         people = []
-        for box, track_id in zip(tracked.xyxy, tracked.tracker_id, strict=True):
-            if track_id < 0:  # not confirmed yet
+        for track in self.tracker.tracks:
+            if track.tracker_id < 0 or track.time_since_update_seconds > self.predict_for + 1e-6:
                 continue
-            state = kalman[track_id]
+            box = seen.get(track.tracker_id, track.get_state_bbox())
+            # The library's Kalman filter state: [x1, y1, x2, y2, vx1, vy1, vx2, vy2], velocities per step.
+            state = track.state_estimator.kf.state.reshape(-1)
             people.append(
                 TrackedPerson(
-                    id=int(track_id) + 1,  # ids start at 1
+                    id=int(track.tracker_id) + 1,  # ids start at 1
                     x=float(box[0] + box[2]) / 2,
                     y=float(box[1] + box[3]) / 2,
                     vx=float(state[4] + state[6]) / 2 * REFERENCE_RATE,

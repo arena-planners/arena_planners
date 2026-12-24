@@ -8,7 +8,7 @@ import rclpy.duration
 import rclpy.time
 import tf2_ros
 from arena_people_msgs.msg import PedestrianFrame
-from arena_rclpy_mixins.params import Param, ParamGroup
+from arena_rclpy_mixins.params import Param, ParamGroup, Range
 from arena_rclpy_mixins.spin import spin_node
 from geometry_msgs.msg import PointStamped, TransformStamped
 from rclpy.node import Node
@@ -29,6 +29,12 @@ class PerceptionParams(ParamGroup):
     OUTPUT_TOPIC = Param[str]("output_topic", "perceived_peds", "Where the perceived pedestrians are published.")
     TARGET_FRAME = Param[str]("target_frame", "map", "Frame the pedestrians are published in.")
     RADIUS = Param[float]("radius", 0.25, "Radius (m) given to every perceived pedestrian.")
+    PREDICT_FOR = Param[float](
+        "predict_for",
+        0.1,
+        "Seconds a tracked person the detector misses is still published, at the predicted position.",
+        constraint=Range(0.0, 1.0),
+    )
 
 
 def detections_to_map_points(
@@ -128,7 +134,7 @@ class PerceptionNode(Node):
         params = PerceptionParams(self)
         self.target_frame = params.TARGET_FRAME.value
         self.radius = params.RADIUS.value
-        self.tracker = PeopleTracker()
+        self.tracker = PeopleTracker(params.PREDICT_FOR.value)
         self.tf_buffer = tf2_ros.Buffer()
         self.tf_listener = tf2_ros.TransformListener(self.tf_buffer, self)
         self.publisher = self.create_publisher(PedestrianFrame, params.OUTPUT_TOPIC.value, 10)

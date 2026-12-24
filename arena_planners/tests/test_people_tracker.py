@@ -58,6 +58,17 @@ def test_a_point_seen_in_one_scan_only_is_never_published():
     assert _scan(tracker, []) == []
 
 
+def test_a_missed_person_is_predicted_until_the_time_is_up():
+    tracker = PeopleTracker(predict_for=0.3)
+    for k in range(15):
+        before = _scan(tracker, [(1.0 + 0.12 * k, 2.0)])
+
+    missed = [_scan(tracker, []) for _ in range(4)]
+
+    assert [[p.id for p in people] for people in missed] == [[before[0].id]] * 3 + [[]]
+    assert missed[2][0].x == pytest.approx(before[0].x + 0.36, abs=0.06)
+
+
 def test_a_young_jittery_track_missed_briefly_comes_back_with_the_same_id():
     tracker = PeopleTracker()
     _scan(tracker, [(1.0, 0.0)])
