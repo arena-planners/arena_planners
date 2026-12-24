@@ -346,6 +346,7 @@ class PlannerEdgeNode(ArenaMixinNode):
         self._ticks: _Ticks | None = None
         self._resets: int = 0
         self.lost_inputs: frozenset[str] = frozenset()
+        self.missed_inputs: dict[str, int] = {}
         self._aligned: bool = False
         self._turn = asyncio.Lock()  # held by a planner step and by a reset
         self._held = False
@@ -744,6 +745,8 @@ class PlannerEdgeNode(ArenaMixinNode):
             if waited >= (_FIRST_INPUT_TIMEOUT_S if self._driving and not self._aligned else _INPUT_TIMEOUT_S):
                 names = ", ".join(sorted(owed))
                 self.get_logger().warning(f"tick without its {names} sample", throttle_duration_sec=10.0)
+                for name in owed:
+                    self.missed_inputs[name] = self.missed_inputs.get(name, 0) + 1
                 if dropped := self._obs_manager.miss(owed):
                     self.get_logger().warning(f"no longer waiting for the samples of {', '.join(sorted(dropped))}")
                     self.lost_inputs |= frozenset(dropped)
@@ -888,6 +891,7 @@ class PlannerEdgeNode(ArenaMixinNode):
             self._driving = True
             self._resets += 1
             self.lost_inputs = frozenset()
+            self.missed_inputs = {}
             self._aligned = False
             t_after = self.sim_time
             if self._ticks is not None and self._beat is not None:
