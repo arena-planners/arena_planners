@@ -176,6 +176,7 @@ class PlannerProcess:
         self._proc = subprocess.Popen(
             self._command,
             preexec_fn=_die_with_parent,
+            start_new_session=True,
             env=env,
         )
 
@@ -201,13 +202,13 @@ class PlannerProcess:
         self._tree = list(dict.fromkeys((*filter(is_running, self._tree), *present)))
 
     def stop(self, grace_seconds: float = 2.0, *, leaving: bool = False) -> int:
-        """End the tree by SIGINT, SIGTERM and SIGKILL, `grace_seconds` apart, after as long unasked if `leaving`."""
+        """End the tree by SIGTERM and SIGKILL, `grace_seconds` apart, after as long unasked if `leaving`."""
         if self._proc is None:
             return 0
         self.record_tree()
         if leaving:
             self._await_exit(grace_seconds)
-        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGKILL):
+        for sig in (signal.SIGTERM, signal.SIGKILL):
             for process in filter(is_running, self._tree):
                 with contextlib.suppress(ProcessLookupError, PermissionError):
                     os.kill(process.pid, sig)

@@ -54,8 +54,7 @@ def test_stop_returns_within_grace():
     rc = proc.stop(grace_seconds=grace)
     elapsed = time.monotonic() - t0
 
-    # SIGINT delivers before grace expires, SIGTERM and SIGKILL are the fallbacks.
-    assert rc in (-signal.SIGINT, -signal.SIGTERM, -signal.SIGKILL)
+    assert rc == -signal.SIGTERM
     assert elapsed < grace + 30.0
 
 
@@ -93,7 +92,7 @@ def test_context_manager_starts_and_stops():
     with proc:
         assert proc.is_alive()
     assert not proc.is_alive()
-    assert proc.returncode in (-signal.SIGINT, -signal.SIGTERM, -signal.SIGKILL)
+    assert proc.returncode == -signal.SIGTERM
 
 
 def test_context_manager_stops_on_exception():
@@ -222,3 +221,19 @@ def test_a_planner_whose_edge_is_gone_exits_at_start():
         timeout=60,
     )
     assert planner.returncode == 1
+
+
+def test_a_planner_starts_in_its_own_session(tmp_path):
+    seen = tmp_path / "seen"
+    probe = (
+        "import os, pathlib, sys, time; "
+        "pathlib.Path(sys.argv[1]).write_text(str(os.getsid(0) == os.getpid())); time.sleep(60)"
+    )
+    proc = _make_process([sys.executable, "-c", probe, str(seen)])
+    proc.start()
+    deadline = time.monotonic() + 30.0
+    while not seen.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    rc = proc.stop(grace_seconds=0.5)
+    assert seen.read_text() == "True"
+    assert rc == -signal.SIGTERM

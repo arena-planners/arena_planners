@@ -10,6 +10,7 @@ import pathlib
 import random
 import signal
 import sys
+import threading
 import time
 import typing
 
@@ -71,6 +72,16 @@ def _die_with_edge() -> None:
         os.kill(int(edge), 0)
     except ProcessLookupError:
         os._exit(1)
+
+
+class _Stopped(BaseException):
+    """Raised by SIGINT or SIGTERM to end the event loop wherever the planner is."""
+
+
+def _stop(signum: int, _frame: object) -> typing.NoReturn:
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, signal.SIG_IGN)
+    raise _Stopped(signum)
 
 
 @dataclasses.dataclass
@@ -264,7 +275,10 @@ class PlannerSDK:
         on_cancel: typing.Callable[[], None] | None = None,
         on_init: typing.Callable[[dict], None] | None = None,
     ) -> None:
-        """Blocking event loop. Returns when a Shutdown frame is received."""
+        """Blocking event loop. Returns when a Shutdown frame, SIGINT or SIGTERM is received."""
+        handlers = {}
+        if threading.current_thread() is threading.main_thread():
+            handlers = {sig: signal.signal(sig, _stop) for sig in (signal.SIGINT, signal.SIGTERM)}
         try:
             self._handshake()
             if on_init is not None:
@@ -282,11 +296,15 @@ class PlannerSDK:
                         self._handle_obs(frame, step_fn)
                     else:
                         self._send_data(Error(code="bad_op", msg=f"unexpected data op: {frame.op!r}", severity="error"))
+        except _Stopped as stopped:
+            _log.info("stopping on %s", signal.Signals(stopped.args[0]).name)
         finally:
             self._data_pull.close()
             self._data_push.close()
             self._control_pull.close()
             self._control_push.close()
+            for sig, handler in handlers.items():
+                signal.signal(sig, handler)
 
     def _handshake(self) -> None:
         """Receive Init on the control channel, send InitAck back."""
