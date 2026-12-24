@@ -214,14 +214,6 @@ class ArenaPedestrianCollector(Collector[arena_people_msgs.PedestrianFrame, Aren
                 "its publisher stopped",
             )
         return crowd
-        stamp = self._latest_msg.header.stamp
-        age = (self._node.get_clock().now().nanoseconds - stamp.sec * 10**9 - stamp.nanosec) / 1e9
-        if age > self.timeout:
-            raise StaleCrowdError(
-                f"the crowd on {self.topic} is {age:.2f} sim s old, over its {self.timeout:g} s timeout: "
-                "its publisher stopped"
-            )
-        return crowd
 
 
 class ImageCollector(Collector[sensor_msgs.Image, ImageData]):
