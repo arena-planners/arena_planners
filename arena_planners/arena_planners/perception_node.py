@@ -147,7 +147,8 @@ class PerceptionNode(Node):
             self.get_logger().warn(f"perception: no transform for this scan: {exc}", throttle_duration_sec=5.0)
             return
         points, scores = detections_to_map_points(detections, transform)
-        people = self.tracker.update(points, scores)
+        stamp = detections.header.stamp.sec + detections.header.stamp.nanosec * 1e-9
+        people = self.tracker.update(points, scores, stamp)
         frame = people_to_frame(people, detections, transform.header.frame_id, self.radius)
         self.publisher.publish(frame)
         self.marker_publisher.publish(frame_to_markers(frame))

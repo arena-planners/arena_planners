@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import itertools
+
 import numpy as np
 import pytest
 
@@ -9,11 +11,12 @@ pytest.importorskip("trackers")
 
 from arena_planners.people_tracker import PeopleTracker
 
+CLOCK = itertools.count()
 JITTER = [(0.0, 0.0), (0.12, 0.06), (-0.05, 0.1), (0.08, -0.07), (-0.1, -0.02), (0.04, 0.09)]
 
 
 def _scan(tracker: PeopleTracker, points: list[tuple[float, float]], score: float = 0.9):
-    return tracker.update(np.array(points, dtype=float).reshape(-1, 2), np.full(len(points), score))
+    return tracker.update(np.array(points, dtype=float).reshape(-1, 2), np.full(len(points), score), next(CLOCK) * 0.1)
 
 
 def test_a_walker_keeps_one_id_and_gets_its_velocity():
@@ -25,6 +28,16 @@ def test_a_walker_keeps_one_id_and_gets_its_velocity():
     assert len(people) == 1
     assert people[0].vx == pytest.approx(1.2, abs=0.2)
     assert people[0].vy == pytest.approx(0.0, abs=0.2)
+
+
+@pytest.mark.parametrize("rate", [5.0, 25.0, 40.0])
+def test_the_velocity_does_not_depend_on_the_scan_rate(rate):
+    tracker = PeopleTracker()
+
+    for k in range(int(3 * rate)):
+        people = tracker.update(np.array([[1.0 + 1.2 * k / rate, 2.0]]), np.array([0.9]), k / rate)
+
+    assert people[0].vx == pytest.approx(1.2, abs=0.1)
 
 
 def test_a_jittery_standing_person_stays_near_zero_velocity():
