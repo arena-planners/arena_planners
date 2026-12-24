@@ -65,3 +65,11 @@ def test_a_registered_name_stays_itself(tmp_path, recwarn):
 
 def test_an_unknown_name_passes_through(tmp_path):
     assert registry.canonical("nobody", _aliased(tmp_path)) == "nobody"
+
+
+def test_a_detector_directory_needs_its_manifest(tmp_path):
+    detector = tmp_path / "arena_planners" / "detectors" / "dr_spaam"
+    detector.mkdir(parents=True)
+    assert registry.detector_dir("dr_spaam", tmp_path) is None
+    (detector / "detector.yaml").write_text("sensor: laserscan\n")
+    assert registry.detector_dir("dr_spaam", tmp_path) == detector

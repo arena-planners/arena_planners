@@ -35,9 +35,9 @@ def _targets(args: argparse.Namespace) -> list[tuple[str, Path | None]]:
     elif args.names:
         names = args.names
     else:
-        print("arena_planners: specify planner name(s) or --all", file=sys.stderr)
+        print("arena_planners: specify planner or detector name(s) or --all", file=sys.stderr)
         raise SystemExit(2)
-    return [(name, registry.planner_dir(name, root)) for name in names]
+    return [(name, registry.planner_dir(name, root) or registry.detector_dir(name, root)) for name in names]
 
 
 def _size(n: int) -> str:

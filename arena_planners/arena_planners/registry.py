@@ -8,6 +8,7 @@ from pathlib import Path
 
 _SDK = "arena_planners"
 PLANNERS_SUBDIR = f"{_SDK}/planners"
+DETECTORS_SUBDIR = f"{_SDK}/detectors"
 _MARKER = "planner.py"
 
 
@@ -90,6 +91,12 @@ def planner_dir(name: str, root: Path) -> Path | None:
     if (local / _MARKER).is_file():
         return local
     return None
+
+
+def detector_dir(name: str, root: Path) -> Path | None:
+    """Directory of the people detector `name`, None when its submodule is not checked out."""
+    path = root / DETECTORS_SUBDIR / name
+    return path if (path / "detector.yaml").is_file() else None
 
 
 def aliases(root: Path) -> dict[str, str]:
