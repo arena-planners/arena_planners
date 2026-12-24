@@ -19,3 +19,4 @@ NavigationPath = np.ndarray  # shape (N, 2) -> XY waypoints
 ImageData = np.ndarray  # shape (C, H, W) or (H, W)
 SafetyStatus = bool
 ArenaPedestrianDetections = np.ndarray  # shape (N, 5) -> [id, x, y, vx, vy]
+WallSegments = np.ndarray  # shape (N, 4) -> [x0, y0, x1, y1]

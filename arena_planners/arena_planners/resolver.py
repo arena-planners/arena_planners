@@ -10,6 +10,7 @@ import sys
 import typing
 import warnings
 import xml.etree.ElementTree as ET
+from collections.abc import Collection
 from pathlib import Path
 
 from arena_planners import goal, registry
@@ -31,12 +32,24 @@ _ARENA_PLANNERS_SUBDIR = "arena_planners/planners"
 
 _NAV2_BASE_CLASSES: dict[str, str] = {
     "nav2_core::Controller": "controller",
+    "nav2_core::GlobalPlanner": "global_planner",
+}
+
+_NAV2_CONFIGS: dict[str, tuple[str, str, str]] = {
+    "controller": ("controllers", "controller_config.yaml", "controller_plugins"),
+    "global_planner": ("planners", "planner_config.yaml", "planner_plugins"),
 }
 
 
 class Nav2Plugin(typing.NamedTuple):
     class_name: str
     kind: str
+
+
+class Nav2Config(typing.NamedTuple):
+    name: str
+    kind: str
+    class_name: str
 
 
 class ResolvedPlanner(typing.NamedTuple):
@@ -124,11 +137,22 @@ def _registry_paths(workspace_root: Path) -> dict[str, list[str]]:
     return registry.submodule_paths(workspace_root)
 
 
+_AGENT_CHECKPOINTS = ("best_model.zip", "last_model.zip")
+
+
+def _agents_dir(workspace_root: Path) -> Path:
+    """ROSNAV_AGENTS_DIR, else the workspace's arena_training/agents."""
+    configured = os.environ.get("ROSNAV_AGENTS_DIR")
+    return Path(configured).expanduser() if configured else workspace_root / "arena_training" / "agents"
+
+
 def _rosnav_rl_names(workspace_root: Path) -> list[str]:
-    agents_dir = workspace_root / "arena_training" / "agents"
+    agents_dir = _agents_dir(workspace_root)
     if not agents_dir.is_dir():
         return []
-    return sorted(d.name for d in agents_dir.iterdir() if d.is_dir() and (d / "best_model.zip").is_file())
+    return sorted(
+        d.name for d in agents_dir.iterdir() if d.is_dir() and any((d / name).is_file() for name in _AGENT_CHECKPOINTS)
+    )
 
 
 def _debug_enabled() -> bool:
@@ -227,32 +251,42 @@ def _nav2_plugins() -> list[Nav2Plugin]:
     return plugins
 
 
-# keep the old name callable so existing tests and call-sites don't break
 def _nav2_controllers() -> list[str]:
-    return [p.class_name for p in _nav2_plugins()]
+    return [p.class_name for p in _nav2_plugins() if p.kind == "controller"]
+
+
+def _nav2_configs() -> list[Nav2Config]:
+    """The controller and planner config folders of arena_robots whose plugin is installed."""
+    import yaml  # noqa: PLC0415
+
+    installed = set(_nav2_plugins())
+    prefix = _get_packages_with_prefixes().get("arena_robots") if installed else None
+    if prefix is None:
+        return []
+    root = Path(prefix) / "share" / "arena_robots" / "config" / "nav2"
+    configs: list[Nav2Config] = []
+    for kind, (folder, filename, plugins_key) in _NAV2_CONFIGS.items():
+        for path in sorted((root / folder).glob(f"*/{filename}")):
+            config = yaml.safe_load(path.read_text())
+            class_name = config[f"{plugins_key}_dict"][config[plugins_key][0]]["plugin"]
+            if Nav2Plugin(class_name, kind) in installed:
+                configs.append(Nav2Config(path.parent.name, kind, class_name))
+    return configs
 
 
 def _nav2_names() -> list[str]:
-    return [p.class_name for p in _nav2_plugins()]
+    return [config.name for config in _nav2_configs()]
 
 
-def _nav2_short_names() -> list[str]:
-    return [p.class_name.split("::")[-1] for p in _nav2_plugins()]
-
-
-def _nav2_match(name: str) -> Nav2Plugin | None:
-    """Return Nav2Plugin if `name` matches exactly, by suffix, or by case-insensitive suffix prefix."""
-    name_lower = name.lower()
-    for plugin in _nav2_plugins():
-        cls = plugin.class_name
-        if cls == name:
-            return plugin
-        suffix = cls.split("::")[-1]
-        if suffix.lower() == name_lower:
-            return plugin
-        if suffix.lower().startswith(name_lower):
-            return plugin
-    return None
+def _nav2_matches(name: str) -> list[Nav2Config]:
+    """The nav2 configs `name` selects: folder name or class first, then class suffix, then any prefix."""
+    wanted = name.lower()
+    configs = [(config, config.class_name.split("::")[-1].lower()) for config in _nav2_configs()]
+    return (
+        [config for config, _ in configs if name in (config.name, config.class_name)]
+        or [config for config, suffix in configs if suffix == wanted]
+        or [config for config, suffix in configs if suffix.startswith(wanted) or config.name.startswith(wanted)]
+    )
 
 
 def planners_root(workspace_root: Path | None = None) -> Path:
@@ -266,6 +300,7 @@ def planner_dir(name: str, *, workspace_root: Path | None = None) -> Path:
     Raises ResolverError if the planner is not known or not present on disk.
     """
     root = _find_workspace_root(workspace_root)
+    name = registry.canonical(name, root)
     local = root / _ARENA_PLANNERS_SUBDIR / name
     if (local / "planner.py").is_file():
         return local
@@ -332,32 +367,65 @@ def _registry_package_name(name: str, *, workspace_root: Path | None = None) -> 
 
 _KIND_TO_SELECTOR_KEY: dict[str, str] = {
     "controller": "controller",
+    "global_planner": "planner",
+}
+
+_SOURCE_DRIVERS: dict[str, tuple[str, ...]] = {
+    "registry": ("drl", "vla"),
+    "rosnav_rl": ("rosnav_rl",),
+    "nav2": ("nav2",),
+}
+
+CAP_DRIVERS: dict[str, frozenset[str]] = {
+    "mobile": frozenset(driver for drivers in _SOURCE_DRIVERS.values() for driver in drivers),
 }
 
 
-def resolve(name: str, *, workspace_root: Path | None = None) -> ResolvedPlanner:
-    """Look up `name` across all sources in priority order; warn on collisions."""
+def searchable(cap: str, driver: str | None = None) -> bool:
+    """True when `robot.<cap>.planner` names are looked up for that cap, and that driver when given."""
+    drivers = CAP_DRIVERS.get(cap, frozenset())
+    return bool(drivers) if driver is None else driver in drivers
+
+
+def resolve(
+    name: str, *, workspace_root: Path | None = None, cap: str | None = None, driver: str | None = None
+) -> ResolvedPlanner:
+    """Look up `name` across all sources in priority order, or only those of `cap` and `driver`; warn on collisions."""
     root = _find_workspace_root(workspace_root)
+    name = registry.canonical(name, root)
 
     reg_names = _registry_names(root)
     rl_names = _rosnav_rl_names(root)
-    nav2_plugin = _nav2_match(name)
+    nav2_configs = _nav2_matches(name)
+    is_nav2 = registry.kinds(root).get(name) == "nav2"
+    if is_nav2 and not nav2_configs and driver in (None, "nav2"):
+        raise ResolverError(f"planner '{name}' is registered but not installed. Run: arena feature planners add {name}")
 
     hits: list[str] = []
-    if name in reg_names:
+    if name in reg_names and not is_nav2:
         hits.append("registry")
     if name in rl_names:
         hits.append("rosnav_rl")
-    if nav2_plugin is not None:
+    if nav2_configs:
         hits.append("nav2")
 
     if not hits:
         raise ResolverError(
             f"planner '{name}' not found. "
             f"Available: registry={reg_names}, rosnav_rl={rl_names}, "
-            f"nav2={_nav2_short_names()}. "
+            f"nav2={_nav2_names()}. "
             f"To install a registry planner: arena feature planners add <name>"
         )
+
+    allowed = CAP_DRIVERS.get(cap, frozenset()) if cap is not None else None
+    if driver is not None:
+        allowed = frozenset({driver}) & (allowed if allowed is not None else frozenset({driver}))
+    if allowed is not None:
+        fitting = [hit for hit in hits if allowed & set(_SOURCE_DRIVERS[hit])]
+        if not fitting:
+            scope = f"driver {driver!r}" if driver is not None else f"cap {cap!r}"
+            raise ResolverError(f"planner '{name}' does not fit {scope}, names that fit: {names_for(allowed, root)}")
+        hits = fitting
 
     chosen = hits[0]
 
@@ -373,10 +441,11 @@ def resolve(name: str, *, workspace_root: Path | None = None) -> ResolvedPlanner
             raise ResolverError(
                 f"planner '{name}' is registered but not installed. Run: arena feature planners add {name}"
             )
+        vla = is_vla(name, workspace_root=root)
         return ResolvedPlanner(
             name=name,
             source="registry",
-            adapter_kind="vla" if is_vla(name, workspace_root=root) else "drl",
+            adapter_kind=driver if driver in ("drl", "vla") else "vla" if vla else "drl",
             selector_key="planner",
             selector_value=name,
             package_name=_registry_package_name(name, workspace_root=root),
@@ -391,14 +460,25 @@ def resolve(name: str, *, workspace_root: Path | None = None) -> ResolvedPlanner
             selector_value=name,
         )
 
-    assert nav2_plugin is not None
-    selector_key = _KIND_TO_SELECTOR_KEY.get(nav2_plugin.kind, "controller")
+    if len(nav2_configs) > 1:
+        raise ResolverError(
+            f"planner '{name}' matches several nav2 configs, name one: {', '.join(c.name for c in nav2_configs)}"
+        )
+    nav2_config = nav2_configs[0]
     return ResolvedPlanner(
         name=name,
         source="nav2",
         adapter_kind="nav2",
-        selector_key=selector_key,
-        selector_value=nav2_plugin.class_name,
+        selector_key=_KIND_TO_SELECTOR_KEY[nav2_config.kind],
+        selector_value=nav2_config.name,
+    )
+
+
+def names_for(drivers: Collection[str], workspace_root: Path | None = None) -> list[str]:
+    """The planner names the given drivers accept."""
+    available = list_available(workspace_root=workspace_root)
+    return sorted(
+        {name for source, names in available.items() if set(drivers) & set(_SOURCE_DRIVERS[source]) for name in names}
     )
 
 
@@ -408,7 +488,7 @@ def list_available(*, workspace_root: Path | None = None) -> dict[str, list[str]
     return {
         "registry": _registry_names(root),
         "rosnav_rl": _rosnav_rl_names(root),
-        "nav2": _nav2_short_names(),
+        "nav2": _nav2_names(),
     }
 
 

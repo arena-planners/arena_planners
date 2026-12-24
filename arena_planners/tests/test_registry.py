@@ -45,3 +45,23 @@ def test_status_counts_a_git_directory_as_checked_out(tmp_path):
 
 def test_status_is_empty_without_the_sdk(tmp_path):
     assert registry.submodule_status(tmp_path) == {}
+
+
+def _aliased(tmp_path):
+    ws = _workspace(tmp_path)
+    (ws / "arena_planners" / "planners" / "drlvo" / "planner.yaml").write_text("rate_hz: 10\naliases: [scope_old]\n")
+    return ws
+
+
+def test_an_alias_resolves_to_the_planner_listing_it(tmp_path, recwarn):
+    assert registry.canonical("scope_old", _aliased(tmp_path)) == "drlvo"
+    assert "alias of 'drlvo'" in str(recwarn.pop(UserWarning).message)
+
+
+def test_a_registered_name_stays_itself(tmp_path, recwarn):
+    assert registry.canonical("navid", _aliased(tmp_path)) == "navid"
+    assert not recwarn.list
+
+
+def test_an_unknown_name_passes_through(tmp_path):
+    assert registry.canonical("nobody", _aliased(tmp_path)) == "nobody"

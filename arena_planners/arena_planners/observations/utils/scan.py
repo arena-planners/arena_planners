@@ -19,12 +19,12 @@ def canonical_scan(
     range_min: float,
     range_max: float,
     beams: int,
+    yaw: float = 0.0,
+    flipped: bool = False,
+    x: float = 0.0,
+    y: float = 0.0,
 ) -> np.ndarray:
-    """Resample a LaserScan to the canonical layout from its own angle_min/increment.
-
-    Non-returns (nan, inf, any value <= 0 or below range_min) read as range_max, values
-    clip to [range_min, range_max], bearings no beam covers fill with range_max.
-    """
+    """Resample a LaserScan to the canonical layout around the center, the scanner at `x`, `y`, `yaw`."""
     r = np.array(ranges, dtype=np.float32)
     n = r.size
     if n == 0:
@@ -34,17 +34,22 @@ def canonical_scan(
     if n < 2 or angle_increment == 0.0:
         return np.full(beams, range_max, dtype=np.float32)
 
-    theta = _wrap(angle_min + angle_increment * np.arange(n, dtype=np.float64))
-    order = np.argsort(theta, kind="stable")
-    theta = theta[order]
-    r = r[order]
+    bearing = angle_min + angle_increment * np.arange(n, dtype=np.float64)
+    theta = _wrap(yaw - bearing if flipped else yaw + bearing)
+    seen = theta
+    if x or y:
+        hit = r < range_max
+        px, py = x + r * np.cos(theta), y + r * np.sin(theta)
+        seen = np.where(hit, _wrap(np.arctan2(py, px)), theta)
+        r = np.where(hit, np.clip(np.hypot(px, py), range_min, range_max), r)
     phi = _wrap((_TAU / beams) * np.arange(beams, dtype=np.float64))
-    out = np.interp(phi, theta, r, period=_TAU)
+    by_seen = np.argsort(seen, kind="stable")
+    ordered = seen[by_seen]
+    out = np.interp(phi, ordered, r[by_seen], period=_TAU)
 
-    idx = np.searchsorted(theta, phi)
-    gap = np.minimum(
-        np.abs(_wrap(phi - theta[(idx - 1) % n])),
-        np.abs(_wrap(phi - theta[idx % n])),
-    )
-    out[gap > 1.5 * abs(angle_increment)] = range_max
+    idx = np.searchsorted(ordered, phi)
+    below, above = (idx - 1) % n, idx % n
+    gap = np.minimum(np.abs(_wrap(phi - ordered[below])), np.abs(_wrap(phi - ordered[above])))
+    apart = np.abs(by_seen[below] - by_seen[above]) != 1
+    out[apart & (gap > 1.5 * abs(angle_increment))] = range_max
     return out.astype(np.float32)

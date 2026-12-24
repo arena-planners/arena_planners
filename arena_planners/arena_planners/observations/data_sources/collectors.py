@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import arena_people_msgs.msg as arena_people_msgs
 import geometry_msgs.msg as geometry_msgs
 import nav_msgs.msg as nav_msgs
 import numpy as np
 import sensor_msgs.msg as sensor_msgs
+import visualization_msgs.msg as visualization_msgs
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 
 from ..utils.costmap import CostmapGrid
 from ..utils.pose import Pose2DType, pose3d_to_pose2d
@@ -19,6 +23,7 @@ from ..utils.types import (
     Pose2D,
     RobotState,
     RobotVelocity,
+    WallSegments,
 )
 from .base import Collector
 
@@ -65,15 +70,21 @@ def _apply_normalize(arr: np.ndarray, mode: str | None) -> np.ndarray:
 
 
 class LaserScanCollector(Collector[sensor_msgs.LaserScan, LidarRanges]):
-    """Emits the canonical scan (see utils.scan), at `canonical_beams` or the message's own count."""
+    """The canonical scan at `canonical_beams` or the message's own count, `mount` applied unless in its base frame."""
 
-    def __init__(self, name: str, topic: str, canonical_beams: int | None = None, **kwargs) -> None:
+    def __init__(
+        self, name: str, topic: str, canonical_beams: int | None = None, mount: dict | None = None, **kwargs
+    ) -> None:
         if canonical_beams is not None and (not isinstance(canonical_beams, int) or canonical_beams <= 0):
             raise ValueError(f"{name}: canonical_beams must be a positive int, got {canonical_beams!r}")
         self._canonical_beams = canonical_beams
+        self._mount = mount
         super().__init__(name, topic, **kwargs)
 
     def _preprocess(self, msg: sensor_msgs.LaserScan) -> LidarRanges:
+        mount = self._mount
+        if mount is not None and msg.header.frame_id.rsplit("/", 1)[-1] == mount["base"]:
+            mount = None
         return canonical_scan(
             msg.ranges,
             float(msg.angle_min),
@@ -81,10 +92,17 @@ class LaserScanCollector(Collector[sensor_msgs.LaserScan, LidarRanges]):
             float(msg.range_min),
             float(msg.range_max),
             self._canonical_beams or len(msg.ranges),
+            yaw=0.0 if mount is None else float(mount["yaw"]),
+            flipped=mount is not None and bool(mount["flipped"]),
+            x=0.0 if mount is None else float(mount["x"]),
+            y=0.0 if mount is None else float(mount["y"]),
         )
 
 
 class OdometryCollector(Collector[nav_msgs.Odometry, RobotState]):
+    period_s = 0.0
+    lag_steps = 1
+
     def _preprocess(self, msg: nav_msgs.Odometry) -> RobotState:
         pose2d = pose3d_to_pose2d(msg.pose.pose)
         return np.array(
@@ -109,6 +127,8 @@ class PoseStampedCollector(Collector[geometry_msgs.PoseStamped, Pose2D]):
 class PathCollector(Collector[nav_msgs.Path, NavigationPath]):
     """Flattens nav_msgs/Path poses to (N, 3) ndarray: [x, y, yaw]."""
 
+    strict = True
+
     def _preprocess(self, msg: nav_msgs.Path) -> NavigationPath:
         if not msg.poses:
             return np.empty((0, 3), dtype=Pose2DType)
@@ -120,6 +140,8 @@ class PathCollector(Collector[nav_msgs.Path, NavigationPath]):
 
 
 class TwistCollector(Collector[geometry_msgs.Twist, RobotVelocity]):
+    stamped = False
+
     def _preprocess(self, msg: geometry_msgs.Twist) -> RobotVelocity:
         return np.array((msg.linear.x, msg.linear.y, msg.angular.z), dtype=np.float32)
 
@@ -131,6 +153,8 @@ class OccupancyGridCollector(Collector[nav_msgs.OccupancyGrid, CostmapGrid]):
     by generators running in this process, and the bridge drops it rather than
     paying tens of kilobytes per tick to send it to every planner subprocess.
     """
+
+    strict = True
 
     def _preprocess(self, msg: nav_msgs.OccupancyGrid) -> CostmapGrid:
         info = msg.info
@@ -145,10 +169,19 @@ class OccupancyGridCollector(Collector[nav_msgs.OccupancyGrid, CostmapGrid]):
         )
 
 
+class StaleCrowdError(RuntimeError):
+    """The last crowd a planner would see is older than its collector allows."""
+
+    def __init__(self, source: str, message: str) -> None:
+        super().__init__(message)
+        self.source = source
+
+
 class ArenaPedestrianCollector(Collector[arena_people_msgs.PedestrianFrame, ArenaPedestrianDetections]):
-    """Flattens arena_people_msgs/PedestrianFrame to (N, 5) ndarray: [id, x, y, vx, vy]."""
+    """Flattens arena_people_msgs/PedestrianFrame to (N, 5) ndarray: [id, x, y, vx, vy], never over `timeout` old."""
 
     simulation_scoped = True  # arena_peds is published at the env (simulation) namespace, not the robot's
+    timeout = 0.5
 
     def _preprocess(self, msg: arena_people_msgs.PedestrianFrame) -> ArenaPedestrianDetections:
         n = len(msg.id)
@@ -158,6 +191,29 @@ class ArenaPedestrianCollector(Collector[arena_people_msgs.PedestrianFrame, Aren
             out[:, 1:3] = np.frombuffer(msg.position, dtype=np.float64).reshape(n, 3)[:, :2]
             out[:, 3:5] = np.frombuffer(msg.linear, dtype=np.float64).reshape(n, 3)[:, :2]
         return out
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._tick_ns: int | None = None
+
+    def select(self, now_ns: int) -> None:
+        self._tick_ns = now_ns
+        super().select(now_ns)
+
+    def get_observation(self, *args: object, **kwargs: object) -> ArenaPedestrianDetections | None:
+        crowd = super().get_observation(*args, **kwargs)
+        tick_ns, self._tick_ns = self._tick_ns, None
+        if crowd is None or tick_ns is None or self._latest_msg is None:
+            return crowd
+        stamp = self._latest_msg.header.stamp
+        age = (tick_ns - stamp.sec * 10**9 - stamp.nanosec) / 1e9
+        if age > self.timeout:
+            raise StaleCrowdError(
+                self.name,
+                f"the crowd on {self.topic} is {age:.2f} sim s old, over its {self.timeout:g} s timeout: "
+                "its publisher stopped",
+            )
+        return crowd
 
 
 class ImageCollector(Collector[sensor_msgs.Image, ImageData]):
@@ -228,3 +284,42 @@ class CompressedImageCollector(Collector[sensor_msgs.CompressedImage, ImageData]
         arr = _apply_resize(arr, self._output_size)
         arr = _apply_normalize(arr, self._normalize)
         return arr
+
+
+_OPEN_DOOR_RGB = (0.2, 0.8, 0.3)
+
+
+def _door_segment(corners: np.ndarray) -> np.ndarray:
+    """Long axis of a door quad `(4, 2)`: the segment between the midpoints of its two short edges."""
+    a, b, c, d = corners
+    if np.linalg.norm(b - a) >= np.linalg.norm(c - b):
+        return np.concatenate(((a + d) / 2, (b + c) / 2))
+    return np.concatenate(((a + b) / 2, (c + d) / 2))
+
+
+class WallSegmentsCollector(Collector[visualization_msgs.MarkerArray, WallSegments]):
+    """The env's `world_markers` as (N, 4) segments in `map`: every wall, plus each door that is not open."""
+
+    simulation_scoped = True
+    stamped = False
+
+    def __init__(self, name: str, topic: str, **kwargs) -> None:
+        super().__init__(name, topic, **kwargs)
+        self.set_qos_profile(
+            QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL, reliability=ReliabilityPolicy.RELIABLE)
+        )
+
+    def _preprocess(self, msg: visualization_msgs.MarkerArray) -> WallSegments:
+        segments: list[np.ndarray] = []
+        for marker in msg.markers:
+            points = np.array([(p.x, p.y) for p in marker.points], dtype=np.float32).reshape(-1, 2)
+            if marker.ns == "walls" and marker.type == visualization_msgs.Marker.LINE_LIST:
+                segments.extend(points[: len(points) // 2 * 2].reshape(-1, 4))
+            elif marker.ns == "doors" and marker.type == visualization_msgs.Marker.TRIANGLE_LIST:
+                for index in range(len(points) // 6):
+                    color = marker.colors[6 * index] if len(marker.colors) > 6 * index else marker.color
+                    if np.allclose((color.r, color.g, color.b), _OPEN_DOOR_RGB, atol=0.05):
+                        continue
+                    quad = points[6 * index : 6 * index + 6]
+                    segments.append(_door_segment(quad[[0, 1, 2, 5]]))
+        return np.array(segments, dtype=np.float32).reshape(-1, 4)

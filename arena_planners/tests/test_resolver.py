@@ -17,6 +17,7 @@ from arena_planners.resolver import (
     list_available,
     planner_dir,
     resolve,
+    searchable,
 )
 
 
@@ -56,6 +57,11 @@ _GITMODULES_WITH_UNCLONED = """\
 """
 
 
+@pytest.fixture(autouse=True)
+def _no_agents_dir_override(monkeypatch):
+    monkeypatch.delenv("ROSNAV_AGENTS_DIR", raising=False)
+
+
 def _make_workspace(tmp_path, *, install_drlvo: bool = True) -> None:
     (tmp_path / "arena_planners").mkdir(parents=True)
     (tmp_path / "arena_planners" / ".gitmodules").write_text(_GITMODULES)
@@ -89,6 +95,22 @@ def ws_collision(tmp_path):
     return tmp_path
 
 
+def test_an_agent_with_only_a_last_model_is_listed_and_one_without_a_checkpoint_is_not(ws):
+    (ws / "arena_training" / "agents" / "unfinished").mkdir()
+    (ws / "arena_training" / "agents" / "unfinished" / "last_model.zip").write_bytes(b"")
+    (ws / "arena_training" / "agents" / "config_only").mkdir()
+    (ws / "arena_training" / "agents" / "config_only" / "training_config.yaml").write_text("")
+    assert list_available(workspace_root=ws)["rosnav_rl"] == ["jackal_drl_v1", "unfinished"]
+
+
+def test_rosnav_agents_dir_replaces_the_workspace_agents(ws, tmp_path_factory, monkeypatch):
+    agents = tmp_path_factory.mktemp("agents")
+    (agents / "elsewhere").mkdir()
+    (agents / "elsewhere" / "best_model.zip").write_bytes(b"")
+    monkeypatch.setenv("ROSNAV_AGENTS_DIR", str(agents))
+    assert list_available(workspace_root=ws)["rosnav_rl"] == ["elsewhere"]
+
+
 def test_resolve_registry(ws):
     result = resolve("drlvo", workspace_root=ws)
     assert result.source == "registry"
@@ -111,7 +133,7 @@ def test_resolve_nav2_by_short_name(ws):
     result = resolve("mppi", workspace_root=ws)
     assert result.source == "nav2"
     assert result.adapter_kind == "nav2"
-    assert result.selector_value == "nav2_mppi_controller::MPPIController"
+    assert result.selector_value == "mppi"
     assert result.selector_key == "controller"
 
 
@@ -119,8 +141,59 @@ def test_resolve_nav2_by_short_name(ws):
 def test_resolve_nav2_full_name(ws):
     result = resolve("nav2_mppi_controller::MPPIController", workspace_root=ws)
     assert result.source == "nav2"
-    assert result.selector_value == "nav2_mppi_controller::MPPIController"
+    assert result.selector_value == "mppi"
     assert result.selector_key == "controller"
+
+
+@pytest.mark.skipif(not _has_ament_index(), reason="ament_index_python not available")
+@pytest.mark.parametrize("name", ["smac_2d", "nav2_smac_planner::SmacPlanner2D", "SmacPlanner2D"])
+def test_resolve_nav2_global_planner(ws, name):
+    result = resolve(name, workspace_root=ws)
+    assert result.adapter_kind == "nav2"
+    assert (result.selector_key, result.selector_value) == ("planner", "smac_2d")
+
+
+@pytest.mark.skipif(not _has_ament_index(), reason="ament_index_python not available")
+def test_a_prefix_of_several_nav2_configs_raises(ws):
+    with pytest.raises(ResolverError, match="smac_2d, smac_hybrid, smac_state_lattice"):
+        resolve("smac", workspace_root=ws)
+
+
+@pytest.mark.skipif(not _has_ament_index(), reason="ament_index_python not available")
+def test_listed_nav2_names_resolve_to_themselves(ws):
+    names = list_available(workspace_root=ws)["nav2"]
+    assert {"mppi", "navfn"} <= set(names)
+    for name in names:
+        assert resolve(name, workspace_root=ws).selector_value == name
+
+
+def test_a_driver_narrows_the_search_to_its_names(ws):
+    assert resolve("drlvo", workspace_root=ws, cap="mobile", driver="drl").adapter_kind == "drl"
+    assert resolve("jackal_drl_v1", workspace_root=ws, cap="mobile").selector_key == "agent"
+    with pytest.raises(ResolverError, match=r"does not fit driver 'nav2', names that fit: \[.*\]"):
+        resolve("drlvo", workspace_root=ws, cap="mobile", driver="nav2")
+    with pytest.raises(ResolverError, match="jackal_drl_v1"):
+        resolve("drlvo", workspace_root=ws, driver="rosnav_rl")
+
+
+def test_a_cap_without_drivers_to_search_takes_no_name(ws):
+    assert searchable("mobile") and searchable("mobile", "nav2")
+    assert not searchable("mobile", "external") and not searchable("arm")
+    with pytest.raises(ResolverError, match="does not fit cap 'arm'"):
+        resolve("drlvo", workspace_root=ws, cap="arm")
+
+
+@pytest.mark.skipif(not _has_ament_index(), reason="ament_index_python not available")
+def test_a_nav2_driver_keeps_a_name_the_registry_also_has(ws):
+    result = resolve("mppi", workspace_root=ws, cap="mobile", driver="nav2")
+    assert (result.adapter_kind, result.selector_key) == ("nav2", "controller")
+
+
+def test_registry_planner_of_kind_nav2_needs_its_plugin(ws):
+    gitmodules = ws / "arena_planners" / ".gitmodules"
+    gitmodules.write_text(_GITMODULES + "\tkind = nav2\n")
+    with pytest.raises(ResolverError, match="arena feature planners add drlvo"):
+        resolve("drlvo", workspace_root=ws)
 
 
 def test_collision_warns_and_returns_registry(ws_collision):

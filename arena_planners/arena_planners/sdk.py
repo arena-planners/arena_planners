@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import ctypes
 import dataclasses
 import logging
+import os
 import pathlib
+import random
+import signal
 import sys
 import time
 import typing
@@ -34,6 +38,7 @@ from arena_planners.bridge.protocol import (
     encode_frame,
 )
 from arena_planners.bridge.transport import (
+    EDGE_PID_ENV,
     ZmqPullTransport,
     ZmqPushTransport,
     endpoints_from_env,
@@ -53,6 +58,19 @@ _ACTION_DIMS: dict[str, int] = {
 }
 
 _DEFAULT_HEARTBEAT_PERIOD_S: float = 1.0
+_PR_SET_PDEATHSIG = 1
+
+
+def _die_with_edge() -> None:
+    """Have the kernel SIGKILL this planner when its launcher ends, and exit now if the edge already has."""
+    edge = os.environ.get(EDGE_PID_ENV)
+    if edge is None:
+        return
+    ctypes.CDLL("libc.so.6", use_errno=True).prctl(_PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0)
+    try:
+        os.kill(int(edge), 0)
+    except ProcessLookupError:
+        os._exit(1)
 
 
 @dataclasses.dataclass
@@ -85,6 +103,7 @@ class PlannerSDK:
         manifest: dict,
         capabilities: dict | None = None,
     ) -> None:
+        _die_with_edge()
         self._action_type: str = manifest["action_type"]
         if self._action_type not in KNOWN_ACTION_TYPES:
             raise ValueError(f"manifest action_type {self._action_type!r} not in {sorted(KNOWN_ACTION_TYPES)}")
@@ -206,6 +225,8 @@ class PlannerSDK:
     ) -> bool:
         """Return True to keep the main loop running, False to shut down."""
         if isinstance(frame, Reset):
+            if frame.seed is not None:
+                seed_rngs(frame.seed)
             if on_reset is not None:
                 on_reset(frame.episode_id, frame.initial_state)
             try:
@@ -292,6 +313,15 @@ class PlannerSDK:
             **self._extra_capabilities,
         }
         self._send_control(InitAck(capabilities=caps))
+
+
+def seed_rngs(seed: int) -> None:
+    """Seed the global generators a planner may draw from: random, and numpy and torch once imported."""
+    random.seed(seed)
+    if (numpy := sys.modules.get("numpy")) is not None:
+        numpy.random.seed(seed % 2**32)
+    if (torch := sys.modules.get("torch")) is not None:
+        torch.manual_seed(seed % 2**63)
 
 
 def main_loop(

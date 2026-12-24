@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import os
+import random
 import threading
 import uuid
 
@@ -28,7 +29,7 @@ from arena_planners.bridge.protocol import (
     encode_frame,
 )
 from arena_planners.bridge.transport import ZmqPullTransport, ZmqPushTransport
-from arena_planners.sdk import PlannerSDK, Step
+from arena_planners.sdk import PlannerSDK, Step, seed_rngs
 
 
 @pytest.fixture(autouse=True)
@@ -526,3 +527,18 @@ class TestChunk:
         assert not thread.is_alive()
         assert isinstance(action, Action)
         assert (action.action_type, action.chunk) == ("waypoints", [[0.3, 0.0], [0.6, 0.1]])
+
+
+def test_seeded_generators_repeat_their_draws() -> None:
+    def draw() -> tuple[float, float]:
+        return random.random(), float(np.random.random())
+
+    seed_rngs(2**63 + 7)
+    first = draw()
+    assert draw() != first
+    seed_rngs(2**63 + 7)
+    assert draw() == first
+
+
+def test_a_reset_carries_its_seed() -> None:
+    assert decode_frame(encode_frame(Reset(episode_id="a", seed=2**63 + 7))).seed == 2**63 + 7

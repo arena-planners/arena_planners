@@ -12,9 +12,11 @@ already exist via the Generator base class in data_sources.base).
 from __future__ import annotations
 
 import time
+from collections.abc import Iterable
 from typing import Any
 
 from arena_rclpy_mixins import Namespace
+from builtin_interfaces.msg import Time as TimeMsg
 from rclpy.node import Node
 from rclpy.qos import QoSProfile
 
@@ -29,6 +31,7 @@ from .data_sources.collectors import (
     PathCollector,
     PoseStampedCollector,
     TwistCollector,
+    WallSegmentsCollector,
 )
 from .data_sources.subgoal import SubgoalGenerator
 from .data_sources.tf import RobotPoseTFGenerator
@@ -43,6 +46,7 @@ _TYPE_REGISTRY: dict[str, type[DataSource]] = {
     "geometry_msgs/PoseStamped": PoseStampedCollector,
     "geometry_msgs/Twist": TwistCollector,
     "arena_people_msgs/PedestrianFrame": ArenaPedestrianCollector,
+    "visualization_msgs/MarkerArray": WallSegmentsCollector,
     "RobotPoseTFGenerator": RobotPoseTFGenerator,
     "SubgoalGenerator": SubgoalGenerator,
 }
@@ -65,10 +69,13 @@ class Pipeline:
             self._collectors[name] = source
             base_ns = self._sim_ns if source.simulation_scoped else self._ns
             topic = source.topic if source.topic.startswith("/") or not self._ns else str(base_ns(source.topic))
-            qos_value = qos if qos is not None else 10
+            qos_value = qos if qos is not None else source.qos_profile or 10
             self._sub_handles.append(
                 self._node.create_subscription(source.message_type, topic, source.update, qos_value)
             )
+            if source.refusals:
+                refusals = str(base_ns(source.refusals)) if self._ns else source.refusals
+                self._sub_handles.append(self._node.create_subscription(TimeMsg, refusals, source.refused, 10))
         elif isinstance(source, Generator):
             self._generators[name] = source
         else:
@@ -82,7 +89,52 @@ class Pipeline:
         else:
             raise KeyError(f"alias {alias!r} -> unknown target {target!r}")
 
-    def collect(self) -> dict[str, Any]:
+    def follow_steps(self, step_s: float) -> None:
+        """Expect samples in step with a sim of `step_s` steps, so `owed` can name the ones a tick still lacks."""
+        for source in self._sources():
+            if isinstance(source, (Collector, RobotPoseTFGenerator)):
+                source.follow_steps(step_s)
+
+    def _sources(self) -> list[DataSource]:
+        return list({id(s): s for s in (*self._collectors.values(), *self._generators.values())}.values())
+
+    def owed(self, now_ns: int) -> dict[str, bool]:
+        """The sources whose sample for `now_ns` is under way, False where that is not certain."""
+        owed: dict[str, bool] = {}
+        for source in self._sources():
+            if isinstance(source, (Collector, RobotPoseTFGenerator)) and (state := source.owed(now_ns)) is not False:
+                owed[source.name] = state is True
+        return owed
+
+    def unborn(self, now_ns: int) -> list[str]:
+        """The sources without a sample since the last reset whose next is not due by a tick at `now_ns`."""
+        return [source.name for source in self._sources() if isinstance(source, Collector) and source.unborn(now_ns)]
+
+    def beat_ns(self, now_ns: int, within_s: float) -> int | None:
+        """The oldest sample stamp a tick at `now_ns` takes from sources of a beat up to `within_s`, if any."""
+        stamps = (s.beat_ns(now_ns, within_s) for s in self._sources() if isinstance(s, Collector))
+        return min((s for s in stamps if s is not None), default=None)
+
+    def beat(self, now_ns: int, within_s: float) -> tuple[int | None, bool | None] | None:
+        """`Collector.beat` of the first source with a beat of up to `within_s`, None without one."""
+        return next(
+            (b for s in self._sources() if isinstance(s, Collector) and (b := s.beat(now_ns, within_s)) is not None),
+            None,
+        )
+
+    def miss(self, names: Iterable[str]) -> list[str]:
+        """Note that the samples of `names` never came, the sources no longer waited for."""
+        return [
+            source.name
+            for source in self._sources()
+            if source.name in names and isinstance(source, Collector) and source.miss()
+        ]
+
+    def collect(self, now_ns: int | None = None) -> dict[str, Any]:
+        """The value of every source, as of the sim time `now_ns` when given."""
+        if now_ns is not None:
+            for collector in {id(c): c for c in self._collectors.values()}.values():
+                collector.select(now_ns)
         out: dict[str, Any] = {name: c.get_observation() for name, c in self._collectors.items()}
         computed: dict[int, Any] = {}
         for name, gen in self._generators.items():
@@ -143,7 +195,7 @@ class Pipeline:
                         "only the robot adapter can bind that to a topic"
                     )
                 topic = params.pop("topic", name)
-                source = cls_(name, topic=topic, **params)
+                source = cls_(name, topic=topic, node=node, **params)
             else:
                 source = cls_(name, node=node, source_frame=source_frame, target_frame=target_frame, **params)
             p.add(name, source)

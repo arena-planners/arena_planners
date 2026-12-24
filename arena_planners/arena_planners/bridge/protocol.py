@@ -48,6 +48,7 @@ class Reset:
     op: str = dataclasses.field(default="reset", init=False, repr=True)
     episode_id: str = ""
     initial_state: dict | None = None
+    seed: int | None = None
 
 
 @dataclasses.dataclass(frozen=False)

@@ -8,15 +8,24 @@ schema validation, error aggregation, sync/wait_for_obs) lives in rosnav_rl.
 
 from __future__ import annotations
 
+import threading
 from abc import ABC, abstractmethod
-from typing import Any, Generic, TypeVar
+from collections import deque
+from typing import Any, Generic, TypeVar, cast
 
+from builtin_interfaces.msg import Time as TimeMsg
 from rclpy.clock import Clock, ClockType
 from rclpy.qos import QoSProfile
 from rclpy.time import Time
 
+from ..sampling import SampleChain, SampleGrid
+
 RosMessageType = TypeVar("RosMessageType")
 ProcessedDataType = TypeVar("ProcessedDataType")
+
+
+_HISTORY = 64
+_MISSES = 5
 
 
 class DataSource(ABC):
@@ -40,6 +49,10 @@ class Collector(Generic[RosMessageType, ProcessedDataType], DataSource):  # noqa
     fallback_value: ProcessedDataType | None = None
     up_to_date_required: bool = False
     simulation_scoped: bool = False  # resolve topic at the simulation namespace, not the robot one
+    stamped: bool = True  # header.stamp is the sim time of the sample
+    strict: bool = False  # a tick takes only samples older than itself
+    period_s: float | None = None  # sim seconds between samples, 0 = every sim step, None = unknown
+    lag_steps: int = 0  # sim steps a sample is stamped behind the clock it comes with
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
@@ -57,10 +70,21 @@ class Collector(Generic[RosMessageType, ProcessedDataType], DataSource):  # noqa
         topic: str,
         node: Any = None,
         up_to_date_required: bool = False,
+        period_s: float | None = None,
+        lag_s: float = 0.0,
+        refusals: str = "",
         **kwargs: Any,
     ):
         super().__init__(name, **kwargs)
         self.topic = topic
+        self.refusals = refusals
+        self._period_s = period_s if period_s is not None else self.period_s
+        self._missed = 0
+        self._absent = False
+        self._refused = False
+        self._lag_ns = round(lag_s * 1e9)
+        self._grid: SampleGrid | SampleChain | None = None
+        self._last_ns: int | None = None
         self._node = node
         self.up_to_date_required = up_to_date_required
 
@@ -71,6 +95,9 @@ class Collector(Generic[RosMessageType, ProcessedDataType], DataSource):  # noqa
         self._qos_profile: QoSProfile | None = None
         self._latest_msg: RosMessageType | None = self.message_type()
 
+        self._history: deque[tuple[int, ProcessedDataType]] = deque(maxlen=_HISTORY)
+        self._lock = threading.Lock()
+
         self.update_count: int = 0
         self.error_count: int = 0
 
@@ -78,11 +105,30 @@ class Collector(Generic[RosMessageType, ProcessedDataType], DataSource):  # noqa
     def _preprocess(self, msg: RosMessageType) -> ProcessedDataType: ...
 
     def update(self, msg: RosMessageType) -> None:
-        self._latest_msg = msg
-        self._value = self._preprocess(msg)
-        self._stale = False
-        self._timestamp = self._clock.now() if self._clock else None
-        self.update_count += 1
+        value = self._preprocess(msg)
+        with self._lock:
+            self._latest_msg = msg
+            self._value = value
+            if self.stamped:
+                stamp = cast("Any", msg).header.stamp
+                stamp_ns = stamp.sec * 10**9 + stamp.nanosec
+                self._history.append((stamp_ns, self._value))
+                self._last_ns = stamp_ns
+                if self._grid is not None:
+                    self._grid.observe(stamp_ns)
+            self._stale = False
+            self._missed = 0
+            self._absent = False
+            self._timestamp = self._clock.now() if self._clock else None
+            self.update_count += 1
+
+    def refused(self, stamp: TimeMsg) -> None:
+        """Take word that the sample due at `stamp` has no content, the last one stays in force."""
+        with self._lock:
+            if self._grid is not None:
+                self._grid.observe(stamp.sec * 10**9 + stamp.nanosec)
+            self._refused = True
+            self._missed = 0
 
     @property
     def stale(self) -> bool:
@@ -90,7 +136,74 @@ class Collector(Generic[RosMessageType, ProcessedDataType], DataSource):  # noqa
 
     @stale.setter
     def stale(self, value: bool) -> None:
-        self._stale = bool(value)
+        with self._lock:
+            self._stale = bool(value)
+            self._refused = False
+            if self._stale:
+                self._history.clear()
+
+    def follow_steps(self, step_s: float) -> None:
+        """Expect a sample every `period_s`, on a sim of `step_s` steps."""
+        if self._period_s is None:
+            return
+        step_ns = round(step_s * 1e9)
+        self._lag_ns += self.lag_steps * step_ns
+        grid = SampleChain if self.strict else SampleGrid
+        self._grid = grid(round(self._period_s * 1e9), step_ns)
+
+    def owed(self, now_ns: int) -> bool | None:
+        """Whether the sample a tick at `now_ns` takes is still under way, None when unknown."""
+        with self._lock:
+            if self._stale and not self._refused:
+                if self._unborn(now_ns):
+                    return False
+                return (self._grid is not None or self.strict) and not self._absent
+            limit = now_ns - self._lag_ns - (1_000_000 if self.strict else 0)
+            return False if self._grid is None else self._grid.owed(limit)
+
+    def unborn(self, now_ns: int) -> bool:
+        """Whether no sample came since the last reset and the next is not due by a tick at `now_ns`."""
+        with self._lock:
+            return self._stale and not self._refused and self._unborn(now_ns)
+
+    def _unborn(self, now_ns: int) -> bool:
+        grid = self._grid
+        return isinstance(grid, SampleGrid) and not self._absent and grid.owed(now_ns - self._lag_ns) is False
+
+    def beat_ns(self, now_ns: int, within_s: float) -> int | None:
+        """The stamp of the sample a tick at `now_ns` takes, None for a source without a beat of up to `within_s`."""
+        if self.strict or self._grid is None or not self._period_s or self._period_s > within_s or self._stale:
+            return None
+        with self._lock:
+            return max((s[0] for s in self._history if s[0] <= now_ns - self._lag_ns), default=None)
+
+    def beat(self, now_ns: int, within_s: float) -> tuple[int | None, bool | None] | None:
+        """Newest sample stamp across resets and whether the next is due by `now_ns`, None past a `within_s` beat."""
+        if self.strict or self._grid is None or not self._period_s or self._period_s > within_s:
+            return None
+        with self._lock:
+            return None if self._last_ns is None else self._last_ns + self._lag_ns, self._grid.owed(
+                now_ns - self._lag_ns
+            )
+
+    def miss(self) -> bool:
+        """Count a tick whose sample never came, True once the source is no longer waited for."""
+        with self._lock:
+            self._absent = self._stale
+            self._missed += 1
+            if self._missed < _MISSES:
+                return False
+            self._grid = None
+            return True
+
+    def select(self, now_ns: int) -> None:
+        """Take the newest sample stamped up to `now_ns` less the lag, the latest one when none is."""
+        limit = now_ns - self._lag_ns - (1 if self.strict else 0)
+        with self._lock:
+            if self._stale or not self._history:
+                return
+            past = (s for s in self._history if s[0] <= limit)
+            self._value = max(past, key=lambda s: s[0], default=self._history[-1])[1]
 
     @property
     def age(self) -> float:

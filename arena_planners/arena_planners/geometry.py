@@ -7,8 +7,54 @@ subgoal extraction. Pure numpy, no ROS, no rclpy.
 from __future__ import annotations
 
 from collections.abc import Callable
+from typing import NamedTuple
 
 import numpy as np
+
+
+class _Arc(NamedTuple):
+    """The part of a path ahead of the robot, with the arc length at the end of each segment."""
+
+    start: tuple[float, float]
+    points: np.ndarray
+    segments: np.ndarray
+    ends: np.ndarray
+
+    def at(self, distance: float) -> tuple[float, float]:
+        i = int(np.searchsorted(self.ends, distance))
+        if i == len(self.ends):
+            return float(self.points[-1, 0]), float(self.points[-1, 1])
+        seg = float(self.segments[i])
+        if i == 0:
+            s = distance / seg if seg > 0 else 0.0
+            px, py = self.start
+            return px + s * (float(self.points[0, 0]) - px), py + s * (float(self.points[0, 1]) - py)
+        s = (distance - float(self.ends[i - 1])) / seg
+        a, b = self.points[i - 1], self.points[i]
+        return float(a[0] + s * (b[0] - a[0])), float(a[1] + s * (b[1] - a[1]))
+
+
+def _arc(path: np.ndarray, robot_pose: np.ndarray) -> _Arc:
+    """Arc of a non-empty path from the point closest to the robot."""
+    pts = np.asarray(path[:, :2], dtype=np.float32)
+    if pts.shape[0] == 1:
+        return _Arc((float(pts[0, 0]), float(pts[0, 1])), pts, np.empty(0), np.empty(0))
+
+    head = pts[:-1]
+    delta = pts[1:] - head
+    seg_len2 = (delta * delta).sum(axis=1)
+    robot_xy = np.array((float(robot_pose[0]), float(robot_pose[1])), dtype=np.float32)
+    offset = robot_xy - head
+    along = np.divide((offset * delta).sum(axis=1), seg_len2, out=np.zeros_like(seg_len2), where=seg_len2 > 0)
+    proj = head + np.clip(along, 0.0, 1.0)[:, None] * delta
+    closest = int(np.argmin(((proj - robot_xy) ** 2).sum(axis=1)))
+
+    px, py = float(proj[closest, 0]), float(proj[closest, 1])
+    ahead = pts[closest + 1 :]
+    segments = np.empty(len(ahead), dtype=np.float64)
+    segments[0] = np.hypot(float(ahead[0, 0]) - px, float(ahead[0, 1]) - py)
+    segments[1:] = np.hypot(delta[closest + 1 :, 0], delta[closest + 1 :, 1])
+    return _Arc((px, py), ahead, segments, np.cumsum(segments))
 
 
 def lookahead_on_path(
@@ -30,37 +76,7 @@ def lookahead_on_path(
     if path.shape[0] == 0:
         return None
 
-    rx, ry = float(robot_pose[0]), float(robot_pose[1])
-    pts = np.asarray(path[:, :2], dtype=np.float32)
-    if pts.shape[0] == 1:
-        return float(pts[0, 0]), float(pts[0, 1])
-
-    head = pts[:-1]
-    delta = pts[1:] - head
-    seg_len2 = (delta * delta).sum(axis=1)
-    robot_xy = np.array((rx, ry), dtype=np.float32)
-    offset = robot_xy - head
-    along = np.divide((offset * delta).sum(axis=1), seg_len2, out=np.zeros_like(seg_len2), where=seg_len2 > 0)
-    proj = head + np.clip(along, 0.0, 1.0)[:, None] * delta
-    closest = int(np.argmin(((proj - robot_xy) ** 2).sum(axis=1)))
-
-    px, py = float(proj[closest, 0]), float(proj[closest, 1])
-    seg = float(np.hypot(float(pts[closest + 1, 0]) - px, float(pts[closest + 1, 1]) - py))
-    if seg >= lookahead:
-        s = lookahead / seg if seg > 0 else 0.0
-        return px + s * (float(pts[closest + 1, 0]) - px), py + s * (float(pts[closest + 1, 1]) - py)
-
-    acc = seg
-    for i in range(closest + 1, pts.shape[0] - 1):
-        seg = float(np.hypot(pts[i + 1, 0] - pts[i, 0], pts[i + 1, 1] - pts[i, 1]))
-        if acc + seg >= lookahead:
-            s = (lookahead - acc) / seg if seg > 0 else 0.0
-            nx = float(pts[i, 0] + s * (pts[i + 1, 0] - pts[i, 0]))
-            ny = float(pts[i, 1] + s * (pts[i + 1, 1] - pts[i, 1]))
-            return nx, ny
-        acc += seg
-
-    return float(pts[-1, 0]), float(pts[-1, 1])
+    return _arc(path, robot_pose).at(lookahead)
 
 
 def lookahead_clear_on_path(
@@ -76,8 +92,8 @@ def lookahead_clear_on_path(
 
     Planners consuming this steer at the chord, not along the path, so a carrot in
     free space is not enough - the whole segment to it has to be traversable.
-    Candidates are scanned outward rather than bisected: chord admissibility is not
-    monotone in distance along the path.
+    Candidates are scanned inward from the end of the path rather than bisected: chord
+    admissibility is not monotone in distance along the path.
 
     Falls back to the `minimum` carrot when nothing is clear, so a robot that has
     already drifted into an obstacle still gets a target to move toward instead of
@@ -86,22 +102,25 @@ def lookahead_clear_on_path(
     if path.shape[0] == 0:
         return None
 
-    best = lookahead_on_path(path, robot_pose, minimum)
+    arc = _arc(path, robot_pose)
     rx, ry = float(robot_pose[0]), float(robot_pose[1])
+    length = float(arc.ends[-1]) if len(arc.ends) else 0.0
 
+    distances = []
     distance = minimum
     while distance <= lookahead:
-        candidate = lookahead_on_path(path, robot_pose, distance)
-        if candidate is None:
+        distances.append(distance)
+        if distance >= length:
             break
-        samples = max(2, int(np.hypot(candidate[0] - rx, candidate[1] - ry) / 0.05))
-        if all(
-            is_clear(rx + (candidate[0] - rx) * t, ry + (candidate[1] - ry) * t) for t in np.linspace(0.0, 1.0, samples)
-        ):
-            best = candidate
         distance += step
 
-    return best
+    for distance in reversed(distances):
+        x, y = arc.at(distance)
+        samples = max(2, int(np.hypot(x - rx, y - ry) / 0.05))
+        if all(is_clear(rx + (x - rx) * t, ry + (y - ry) * t) for t in np.linspace(0.0, 1.0, samples)):
+            return x, y
+
+    return arc.at(minimum)
 
 
 def world_to_robot_frame(
