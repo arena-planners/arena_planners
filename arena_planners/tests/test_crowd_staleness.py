@@ -20,11 +20,14 @@ CONFIG = {"datasources": {"peds": {"type": "arena_people_msgs/PedestrianFrame", 
 class Env:
     """An arena_peds publisher beside a planner pipeline whose ticks carry the sim time."""
 
-    def __init__(self) -> None:
+    def __init__(self, **params: object) -> None:
+        config = {
+            "datasources": {"peds": {**CONFIG["datasources"]["peds"], "params": {"topic": "arena_peds", **params}}}
+        }
         self.planner = Node("crowd_planner", namespace="/env_7")
         self.sim = Node("crowd_sim", namespace="/env_7")
         self.peds = self.sim.create_publisher(arena_people_msgs.PedestrianFrame, "arena_peds", 10)
-        self.pipeline = Pipeline.from_config(CONFIG, self.planner, ns="/env_7", simulation_ns="/env_7")
+        self.pipeline = Pipeline.from_config(config, self.planner, ns="/env_7", simulation_ns="/env_7")
         self.executor = SingleThreadedExecutor()
         for node in (self.planner, self.sim):
             self.executor.add_node(node)
@@ -88,3 +91,21 @@ def test_a_reset_crowd_is_absent_until_the_next_frame(env: Env) -> None:
     assert env.collect()["peds"] is None
     env.step(0.05, publish=True)
     assert len(env.collect()["peds"]) == 1
+
+
+def test_a_perceived_crowd_that_never_comes_after_a_reset_fails_loudly() -> None:
+    env = Env(first_within_s=1.0)
+    try:
+        for _ in range(3):
+            env.step(1.0, publish=False)
+            assert env.collect()["peds"] is None
+        env.step(1.0, publish=True)
+        env.collect()
+        env.pipeline.reset()
+        env.step(0.1, publish=False)
+        assert env.collect()["peds"] is None
+        env.step(1.1, publish=False)
+        with pytest.raises(StaleCrowdError, match="no crowd"):
+            env.collect()
+    finally:
+        env.close()
