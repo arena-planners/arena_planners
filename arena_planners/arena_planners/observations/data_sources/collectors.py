@@ -192,9 +192,11 @@ class ArenaPedestrianCollector(Collector[arena_people_msgs.PedestrianFrame, Aren
             out[:, 3:5] = np.frombuffer(msg.linear, dtype=np.float64).reshape(n, 3)[:, :2]
         return out
 
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
+    def __init__(self, *args: Any, first_within_s: float | None = None, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self._tick_ns: int | None = None
+        self._first_within_s = first_within_s
+        self._waiting_since_ns: int | None = None
 
     def select(self, now_ns: int) -> None:
         self._tick_ns = now_ns
@@ -203,6 +205,10 @@ class ArenaPedestrianCollector(Collector[arena_people_msgs.PedestrianFrame, Aren
     def get_observation(self, *args: object, **kwargs: object) -> ArenaPedestrianDetections | None:
         crowd = super().get_observation(*args, **kwargs)
         tick_ns, self._tick_ns = self._tick_ns, None
+        if crowd is None and tick_ns is not None and self._first_within_s is not None and self.update_count:
+            self._await_first(tick_ns, self._first_within_s)
+        if crowd is not None:
+            self._waiting_since_ns = None
         if crowd is None or tick_ns is None or self._latest_msg is None:
             return crowd
         stamp = self._latest_msg.header.stamp
@@ -214,6 +220,13 @@ class ArenaPedestrianCollector(Collector[arena_people_msgs.PedestrianFrame, Aren
                 "its publisher stopped",
             )
         return crowd
+
+    def _await_first(self, tick_ns: int, within_s: float) -> None:
+        """Refuse a tick more than `within_s` sim seconds after the first one since the reset without a crowd."""
+        if self._waiting_since_ns is None or tick_ns < self._waiting_since_ns:
+            self._waiting_since_ns = tick_ns
+        if tick_ns - self._waiting_since_ns > within_s * 1e9:
+            raise StaleCrowdError(self.name, f"no crowd on {self.topic} for {within_s:g} sim s after the reset")
 
 
 class ImageCollector(Collector[sensor_msgs.Image, ImageData]):
