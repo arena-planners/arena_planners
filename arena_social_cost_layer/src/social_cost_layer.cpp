@@ -99,6 +99,12 @@ void SocialCostLayer::onInitialize()
     throw std::runtime_error{"Failed to lock node in SocialCostLayer::onInitialize"};
   }
 
+  const auto declareParameter = [&](const std::string & param,
+    const rclcpp::ParameterValue & value) {
+      if (!node->has_parameter(name_ + "." + param)) {
+        node->declare_parameter(name_ + "." + param, value);
+      }
+    };
   declareParameter("enabled", rclcpp::ParameterValue(true));
   declareParameter("peds_topic", rclcpp::ParameterValue(peds_topic_));
   declareParameter("personal_space_radius", rclcpp::ParameterValue(personal_space_radius_));
@@ -166,8 +172,8 @@ void SocialCostLayer::onInitialize()
 
   auto sub_opt = rclcpp::SubscriptionOptions();
   sub_opt.callback_group = callback_group_;
-  peds_sub_ = node->create_subscription<arena_people_msgs::msg::PedestrianFrame>(
-    peds_topic_, rclcpp::SensorDataQoS(),
+  peds_sub_ = rclcpp::create_subscription<arena_people_msgs::msg::PedestrianFrame>(
+    *node, peds_topic_, rclcpp::SensorDataQoS(),
     std::bind(&SocialCostLayer::pedestriansCallback, this, std::placeholders::_1), sub_opt);
 
   RCLCPP_INFO(

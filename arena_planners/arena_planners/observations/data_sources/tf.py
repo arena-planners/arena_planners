@@ -75,7 +75,7 @@ class RobotPoseTFGenerator(Generator[Pose2D]):
                 )
                 self._ready = True
             except (tf2_ros.LookupException, tf2_ros.ConnectivityException, tf2_ros.ExtrapolationException) as exc:
-                self._node.get_logger().warn(
+                self._node.get_logger().warning(
                     f"Waiting for transform {self._source_frame!r} -> {self._target_frame!r}: {exc}"
                 )
                 return self._last_pose
@@ -92,7 +92,7 @@ class RobotPoseTFGenerator(Generator[Pose2D]):
             _, _, theta = euler_from_quaternion([r.x, r.y, r.z, r.w])
             self._last_pose = np.array((t.x, t.y, theta), dtype=Pose2DType)
         except (tf2_ros.LookupException, tf2_ros.ConnectivityException, tf2_ros.ExtrapolationException) as exc:
-            self._node.get_logger().warn(
+            self._node.get_logger().warning(
                 f"Could not get transform {self._source_frame!r} -> {self._target_frame!r}: {exc}"
             )
         return self._last_pose

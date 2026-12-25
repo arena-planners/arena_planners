@@ -154,7 +154,7 @@ class PerceptionNode(Node):
         self.waiting.append(ready)
         if len(self.waiting) > MAX_WAITING:
             self.waiting.popleft().cancel()
-            self.get_logger().warn(
+            self.get_logger().warning(
                 f"perception: no transform from {detections.header.frame_id} to {self.target_frame} for a scan",
                 throttle_duration_sec=5.0,
             )

@@ -26,15 +26,16 @@ target_include_directories(arena_social_cost_layer PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>
 )
-ament_target_dependencies(arena_social_cost_layer
-  rclcpp
-  nav2_costmap_2d
-  pluginlib
-  arena_people_msgs
-  geometry_msgs
-  ament_index_cpp
+target_link_libraries(arena_social_cost_layer
+  rclcpp::rclcpp
+  nav2_costmap_2d::nav2_costmap_2d_core
+  nav2_costmap_2d::layers
+  pluginlib::pluginlib
+  ${arena_people_msgs_TARGETS}
+  ${geometry_msgs_TARGETS}
+  ament_index_cpp::ament_index_cpp
+  yaml-cpp
 )
-target_link_libraries(arena_social_cost_layer yaml-cpp)
 
 pluginlib_export_plugin_description_file(nav2_costmap_2d arena_social_cost_layer.xml)
 
@@ -61,8 +62,7 @@ if(BUILD_TESTING)
   target_include_directories(test_agent_class PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   )
-  ament_target_dependencies(test_agent_class ament_index_cpp)
-  target_link_libraries(test_agent_class yaml-cpp)
+  target_link_libraries(test_agent_class ament_index_cpp::ament_index_cpp yaml-cpp)
 endif()
 
 ament_export_include_directories(include)
