@@ -21,7 +21,7 @@ try:
     _ament_available: bool = True
 except ImportError:
 
-    def _get_packages_with_prefixes() -> dict[str, str]:  # type: ignore[misc]
+    def _get_packages_with_prefixes() -> dict[str, str]:
         return {}
 
     _ament_available = False

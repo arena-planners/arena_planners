@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import numpy as np
-from geometry_msgs.msg import Pose2D
+from arena_humansim_msgs.msg import Pose2D
 
 from .types import Pose2DType  # noqa: F401  (re-exported for collectors that import from here)
 

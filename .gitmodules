@@ -32,7 +32,7 @@
 	path = planners/height
 	url = https://github.com/arena-planners/height.git
 	planner = height
-	branch = master
+	branch = lyrical
 	update = rebase
 [submodule "planners/scope"]
 	path = planners/scope
@@ -49,7 +49,7 @@
 [submodule "planners/hateb"]
 	path = planners/hateb
 	url = https://github.com/arena-planners/hateb.git
-	branch = jazzy
+	branch = lyrical
 	planner = hateb
 	kind = nav2
 	update = rebase
@@ -188,10 +188,10 @@
 [submodule "detectors/dr_spaam"]
 	path = detectors/dr_spaam
 	url = https://github.com/arena-planners/dr_spaam.git
-	branch = master
+	branch = lyrical
 	update = rebase
 [submodule "detectors/rtdetr"]
 	path = detectors/rtdetr
 	url = https://github.com/arena-planners/rtdetr.git
-	branch = master
+	branch = lyrical
 	update = rebase
