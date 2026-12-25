@@ -1,0 +1,87 @@
+name: chart
+
+on:
+  push:
+    branches: [jazzy]
+  pull_request:
+    branches: [jazzy]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: chart-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  draw:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.12"
+      - run: pip install pyyaml==6.0.3
+      - name: fetch manifest and top level code of every planner
+        env:
+          GIT_LFS_SKIP_SMUDGE: "1"
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          fetch() {
+            set -e
+            key=$(git config -f .gitmodules --name-only --get-regexp '\.path$' "^$2$")
+            url=$(git config -f .gitmodules "${key%.path}.url")
+            git init -q "$2"
+            git -C "$2" remote add origin "$url"
+            git -C "$2" sparse-checkout set --no-cone /planner.yaml '/*.py'
+            git -C "$2" fetch -q --depth 1 --filter=blob:none origin "$1"
+            git -C "$2" checkout -q --detach FETCH_HEAD
+          }
+          export -f fetch
+          git ls-tree HEAD planners/ | awk '$2 == "commit" {print $3, $4}' | xargs -P 8 -L 1 bash -c 'fetch "$@"' _
+          du -sh planners
+      - name: draw the chart
+        run: python3 media/flow.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: charts
+          path: media/flow-*.svg
+          if-no-files-found: error
+
+  publish:
+    needs: draw
+    if: github.ref == 'refs/heads/jazzy'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: charts
+          path: charts
+      - name: replace the charts branch
+        working-directory: charts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git init -q -b charts
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          git config credential.helper '!gh auth git-credential'
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- flow-*.svg
+          if git fetch -q --depth 1 origin charts && [ "$(git rev-parse 'FETCH_HEAD^{tree}')" = "$(git write-tree)" ]; then
+            echo "charts unchanged"
+            exit 0
+          fi
+          if [ "$(git ls-remote origin refs/heads/jazzy | cut -f1)" != "$GITHUB_SHA" ]; then
+            echo "jazzy has moved on, its own run publishes"
+            exit 0
+          fi
+          git commit -q -m "charts of ${GITHUB_SHA::7}"
+          git push -q --force origin charts

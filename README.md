@@ -2,6 +2,19 @@
 
 Subprocess-isolated DRL planner bridge for Arena-Rosnav. Each planner runs in its own venv (own torch/gym/numpy versions), communicates with Arena over msgpack-on-ZMQ, and is driven by a single `step(features) -> [v, omega]` contract (or a discrete forward/left/right command, or a chunk of waypoints or twists).
 
+## Data flow
+
+<a href="https://raw.githubusercontent.com/arena-planners/arena_planners/charts/flow-light.svg">
+<picture>
+<source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/arena-planners/arena_planners/charts/flow-phone-dark.svg">
+<source media="(max-width: 600px)" srcset="https://raw.githubusercontent.com/arena-planners/arena_planners/charts/flow-phone-light.svg">
+<source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/arena-planners/arena_planners/charts/flow-dark.svg">
+<img src="https://raw.githubusercontent.com/arena-planners/arena_planners/charts/flow-light.svg" width="100%" alt="Data flow of arena_planners: sources, observations, bridge, planners, actions, robot">
+</picture>
+</a>
+
+CI draws the chart from the planner manifests on every push to `jazzy`. `python3 media/flow.py` draws it locally, with every planner checked out under `planners/`.
+
 ## Layout
 
 ```
