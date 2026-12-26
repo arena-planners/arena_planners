@@ -122,9 +122,11 @@ def test_sha_mismatch_raises_with_both_hashes_and_removes_download(tmp_path: Pat
         tmp_path / "planner", f"files:\n  - url: {base}/bad.pt\n    dest: model/bad.pt\n    sha256: {wrong}\n"
     )
     cache = tmp_path / "cache"
-    with pytest.raises(weights.ChecksumError) as err:
+    with pytest.raises(weights.FetchError) as err:
         list(weights.fetch(pdir, cache))
-    assert wrong in str(err.value) and _sha(data) in str(err.value)
+    [(dest, error)] = err.value.failures
+    assert dest == "model/bad.pt" and isinstance(error, weights.ChecksumError)
+    assert wrong in str(error) and _sha(data) in str(error)
     assert list(cache.iterdir()) == []
     assert not (pdir / "model/bad.pt").exists()
 
@@ -133,9 +135,26 @@ def test_http_error_leaves_no_partial_file(tmp_path: Path, server):
     base, _, _ = server
     pdir = _manifest(tmp_path / "planner", f"files:\n  - url: {base}/absent.pt\n    dest: a.pt\n{_SHA_A}")
     cache = tmp_path / "cache"
-    with pytest.raises(urllib.error.HTTPError):
+    with pytest.raises(weights.FetchError) as err:
         list(weights.fetch(pdir, cache))
+    assert [type(error) for _, error in err.value.failures] == [urllib.error.HTTPError]
     assert list(cache.iterdir()) == []
+
+
+def test_a_failed_entry_leaves_the_others_fetched_and_named(tmp_path: Path, server):
+    base, root, _ = server
+    data = b"the second checkpoint"
+    (root / "good.pt").write_bytes(data)
+    good = f"  - url: {base}/good.pt\n    dest: model/good.pt\n    sha256: {_sha(data)}\n"
+    body = f"files:\n  - url: {base}/absent.pt\n    dest: a.pt\n{_SHA_A}{good}"
+    pdir = _manifest(tmp_path / "planner", body)
+    fetched = []
+    with pytest.raises(weights.FetchError) as err:
+        fetched.extend(weights.fetch(pdir, tmp_path / "cache"))
+    assert [item.dest for item in fetched] == ["model/good.pt"]
+    assert (pdir / "model/good.pt").read_bytes() == data
+    assert [dest for dest, _ in err.value.failures] == ["a.pt"]
+    assert str(err.value).startswith("a.pt: ")
 
 
 def test_correct_symlink_is_left_alone(served):
@@ -176,10 +195,16 @@ def test_hf_entry_with_verified_dest_needs_no_network(tmp_path: Path):
     assert [f.status for f in weights.fetch(pdir, cache)] == ["cached"]
 
 
-def test_gated_error_names_the_terms_page_and_the_login():
-    message = str(weights.GatedError("nvidia/X-Mobility"))
-    assert "https://huggingface.co/nvidia/X-Mobility" in message
-    assert "hf auth login" in message and "HF_TOKEN" in message
+def test_gated_error_without_a_token_says_where_the_token_goes():
+    message = str(weights.GatedError("nvidia/X-Mobility", token=False, token_path="/hf/token"))
+    assert "https://huggingface.co/nvidia/X-Mobility" in message and "license" in message
+    assert "HF_TOKEN" in message and "/hf/token" in message and "hf auth login" in message
+
+
+def test_gated_error_with_a_token_asks_for_the_license():
+    message = str(weights.GatedError("nvidia/X-Mobility", token=True, token_path="/hf/token"))
+    assert "https://huggingface.co/nvidia/X-Mobility" in message and "not accepted its license" in message
+    assert "/hf/token" not in message
 
 
 def test_hf_kwargs_forward_revision():

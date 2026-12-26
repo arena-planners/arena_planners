@@ -82,7 +82,7 @@ The node publishes a `vision_msgs/Detection3DArray` on `people_detections` for e
 
 1. Create a submodule under `planners/<name>/` matching the contract in [planners/README.md](planners/README.md).
 2. Register it in this repo's `.gitmodules` with a `planner = <name>` tag.
-3. From Arena: `arena feature planners add <name>` initializes the submodule and fetches and verifies the weights declared in `weights.yaml`, if present. For a gated Hugging Face repo the fetch names the page where the terms are accepted and stops for that planner. Accept them, log in with `hf auth login` (or set `HF_TOKEN`) and run the command again.
+3. From Arena: `arena feature planners add <name>` initializes the submodule and fetches and verifies the weights declared in `weights.yaml`, if present. A file that cannot be fetched is named with its reason, the planner's other files are still fetched, and `add`, `install` and `update` end nonzero. A gated Hugging Face repo needs a token whose account accepted the repo's license: the fetch names the license page and where the token goes (`HF_TOKEN`, or the token file `hf auth login` writes under `$HF_HOME`, `/opt/arena_ws/data/hf` in the container). Then run `python3 -m arena_planners fetch <name>`.
 
 ## MCP domain
 
