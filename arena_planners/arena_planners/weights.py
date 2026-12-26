@@ -33,12 +33,30 @@ class ChecksumError(RuntimeError):
 
 
 class GatedError(RuntimeError):
-    """A Hugging Face repo whose terms the logged-in account has not accepted."""
+    """A gated Hugging Face repo that the current token, if any, may not read."""
 
-    def __init__(self, repo: str) -> None:
-        login = "log in with `hf auth login` (or set HF_TOKEN), then fetch again"
-        super().__init__(f"{repo} is gated: accept its terms at https://huggingface.co/{repo}, {login}")
+    def __init__(self, repo: str, *, token: bool, token_path: str) -> None:
+        page = f"https://huggingface.co/{repo}"
+        if token:
+            how = (
+                "the account of the Hugging Face token in use has not accepted its license: "
+                f"accept it at {page} with that account, then fetch again"
+            )
+        else:
+            how = (
+                f"it needs a Hugging Face token whose account accepted its license: accept it at {page}, then "
+                f"set HF_TOKEN or put the token in {token_path} (`hf auth login` writes it there), then fetch again"
+            )
+        super().__init__(f"{repo} is gated, {how}")
         self.repo = repo
+
+
+class FetchError(RuntimeError):
+    """Declared files that could not be fetched, raised after every other entry was fetched."""
+
+    def __init__(self, failures: list[tuple[str, Exception]]) -> None:
+        super().__init__("; ".join(f"{dest}: {exc}" for dest, exc in failures))
+        self.failures = failures
 
 
 @dataclass(frozen=True)
@@ -247,7 +265,7 @@ def _fetch_hf(entry: Entry, dest: Path, cache: Path) -> tuple[Path | None, str]:
             return None, _verify(dest, entry.sha256, _hf_marker(cache, dest.resolve()))
         except ChecksumError:
             pass
-    from huggingface_hub import hf_hub_download, try_to_load_from_cache
+    from huggingface_hub import constants, get_token, hf_hub_download, try_to_load_from_cache
     from huggingface_hub.errors import GatedRepoError
 
     kwargs = hf_kwargs(entry)
@@ -255,7 +273,7 @@ def _fetch_hf(entry: Entry, dest: Path, cache: Path) -> tuple[Path | None, str]:
     try:
         path = Path(hf_hub_download(**kwargs))
     except GatedRepoError as exc:
-        raise GatedError(kwargs["repo_id"]) from exc
+        raise GatedError(kwargs["repo_id"], token=get_token() is not None, token_path=constants.HF_TOKEN_PATH) from exc
     status = _verify(path, entry.sha256, _hf_marker(cache, path.resolve()))
     return path, status if was_cached else "downloaded"
 
@@ -270,14 +288,21 @@ def _link(dest: Path, target: Path) -> None:
 
 
 def fetch(planner_dir: Path, cache: Path | None = None) -> Iterator[Fetched]:
-    """Download, verify and link each declared file, yielding one `Fetched` per entry as it completes."""
+    """Download, verify and link each declared file, yield a `Fetched` per entry, raise `FetchError` on failures."""
     cache = cache_root() if cache is None else cache
+    failures: list[tuple[str, Exception]] = []
     for entry in read(planner_dir):
         dest = planner_dir / entry.dest
-        if entry.url is None:
-            target, status = _fetch_hf(entry, dest, cache)
-        else:
-            target, status = _fetch_url(entry, cache)
+        try:
+            if entry.url is None:
+                target, status = _fetch_hf(entry, dest, cache)
+            else:
+                target, status = _fetch_url(entry, cache)
+        except Exception as exc:
+            failures.append((entry.dest, exc))
+            continue
         if target is not None:
             _link(dest, target)
         yield Fetched(entry.dest, dest.stat().st_size, status)
+    if failures:
+        raise FetchError(failures)
