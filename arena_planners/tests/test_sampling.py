@@ -41,6 +41,16 @@ def test_a_sample_off_the_grid_starts_over() -> None:
     assert grid.owed(12 * STEP) is True
 
 
+def test_an_odd_first_sample_one_step_before_the_grid_is_forgotten() -> None:
+    step, period = 20_000_000, 100_000_000
+    grid = SampleGrid(period, step)
+    grid.observe(8_679_840_000)
+    for stamp in range(8_700_000_000, 12_000_000_000, period):
+        grid.observe(stamp)
+        assert grid.owed(stamp + period - step) is False
+        assert grid.owed(stamp + period) is True
+
+
 def test_a_stamp_between_sim_steps_counts_as_the_step_after_it() -> None:
     step = 20_000_000
     grid = SampleGrid(step, step)

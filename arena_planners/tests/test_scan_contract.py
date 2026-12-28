@@ -6,6 +6,7 @@ import importlib.util
 import pathlib
 
 import numpy as np
+import pytest
 
 _SCAN_PY = pathlib.Path(__file__).parents[1] / "arena_planners" / "observations" / "utils" / "scan.py"
 _spec = importlib.util.spec_from_file_location("scan", _SCAN_PY)
@@ -138,6 +139,59 @@ def test_bearings_an_off_center_scanner_does_not_reach_read_free():
 def test_an_aligned_mount_leaves_the_scan_bit_for_bit():
     args = (_scan(640, -np.pi, 2 * np.pi / 639, np.inf), -np.pi, 2 * np.pi / 639, RANGE_MIN, RANGE_MAX, BEAMS)
     np.testing.assert_array_equal(canonical_scan(*args), canonical_scan(*args, yaw=0.0, flipped=False, x=0.0, y=0.0))
+
+
+def _hall(x: float, y: float, bearing: np.ndarray, person: tuple[float, float, float]) -> tuple[np.ndarray, np.ndarray]:
+    """Ranges from `x`, `y` along each bearing to the walls of a 10 by 6 m hall and to a round person in it."""
+    c, s = np.cos(bearing), np.sin(bearing)
+    with np.errstate(divide="ignore"):
+        wall = np.minimum((5.0 - np.sign(c) * x) / np.abs(c), (3.0 - np.sign(s) * y) / np.abs(s))
+    dx, dy, radius = person[0] - x, person[1] - y, person[2]
+    along, off = c * dx + s * dy, np.abs(s * dx - c * dy)
+    chord = np.sqrt(np.maximum(radius**2 - off**2, 0.0))
+    return wall, np.where((off < radius) & (along > 0), along - chord, np.inf)
+
+
+@pytest.mark.parametrize("beams_in", [1081, 1440, 720])
+@pytest.mark.parametrize("radius", [0.05, 0.15])
+def test_an_off_center_scanner_shows_a_person_in_front_of_the_wall_behind_them(beams_in: int, radius: float) -> None:
+    x, inc = 0.4, 2 * np.pi / beams_in
+    phi, angle = 2 * np.pi * np.arange(BEAMS) / BEAMS, -np.pi + inc * np.arange(beams_in)
+    shown, off = [], []
+    for bearing in np.deg2rad(np.arange(0.0, 360.0, 15.0)):
+        person = (1.6 * np.cos(bearing), 1.6 * np.sin(bearing), radius)
+        ranges = np.minimum(*_hall(x, 0.0, angle, person))
+        out = canonical_scan(ranges, -np.pi, inc, RANGE_MIN, RANGE_MAX, BEAMS, x=x)
+        wall, body = _hall(0.0, 0.0, phi, person)
+        on = body < wall
+        shown.append(np.mean(out[on] < body[on] + 0.1))
+        off.append(np.mean(np.abs(out[~on] - wall[~on]) > 0.3))
+        assert np.min(out[on]) == pytest.approx(np.min(body[on]), abs=0.02)
+    assert np.mean(shown) > 0.85
+    assert np.mean(off) < 0.01
+
+
+def test_a_slanted_wall_with_sparse_hits_has_no_holes():
+    x, n = 0.4, 90
+    inc = 2 * np.pi / n
+    angle = -np.pi + inc * np.arange(n)
+    ranges, _ = _hall(x, 0.0, angle, (100.0, 0.0, 0.1))
+    out = canonical_scan(ranges, -np.pi, inc, RANGE_MIN, RANGE_MAX, BEAMS, x=x)
+    wall, _ = _hall(0.0, 0.0, 2 * np.pi * np.arange(BEAMS) / BEAMS, (100.0, 0.0, 0.1))
+    np.testing.assert_allclose(out, wall, rtol=0.06)
+
+
+def test_the_robots_own_parts_are_left_out_of_the_scan():
+    angle = -np.pi + np.deg2rad(0.5) * np.arange(720)
+    arc, behind = (np.deg2rad(150.0), np.deg2rad(160.0), 0.3), (angle > np.deg2rad(149.9)) & (angle < np.deg2rad(160.1))
+    ranges = np.full(720, 4.0, dtype=np.float32)
+    ranges[behind] = 0.31
+    args = (-np.pi, np.deg2rad(0.5), RANGE_MIN, RANGE_MAX, BEAMS)
+    np.testing.assert_allclose(canonical_scan(ranges, *args, own=[arc]), 4.0, rtol=0.01)
+    ranges[behind] = 1.0
+    shown = canonical_scan(ranges, *args, own=[arc])
+    np.testing.assert_array_equal(shown, canonical_scan(ranges, *args))
+    assert shown.min() == 1.0
 
 
 def test_degenerate_inputs():

@@ -63,6 +63,15 @@ def _idle_looks(root: int) -> int:
     return watch.idle_looks
 
 
+def _becomes_idle(root: int) -> bool:
+    """Whether LOOKS looks in a row find nothing active within 30 s, a stop can still wake the shell once."""
+    watch = ActivityWatch(root)
+    deadline = time.monotonic() + 30.0
+    while watch.look() < LOOKS and time.monotonic() < deadline:
+        time.sleep(LOOK_PERIOD_S)
+    return watch.idle_looks == LOOKS
+
+
 @pytest.mark.parametrize("code", [POLLING, COMPUTING], ids=["polling", "computing"])
 def test_a_planner_at_work_is_active(spawn, code):
     assert _idle_looks(spawn(code)) == 0
@@ -72,19 +81,22 @@ def test_a_planner_at_work_is_active(spawn, code):
 def test_a_stopped_planner_is_idle(spawn, code):
     root = spawn(code)
     _stop_planner(root)
-    assert _idle_looks(root) == LOOKS
+    assert _becomes_idle(root)
 
 
 def test_a_deadlocked_planner_is_idle(spawn):
-    assert _idle_looks(spawn(DEADLOCKED)) == LOOKS
+    assert _becomes_idle(spawn(DEADLOCKED))
 
 
 def test_a_planner_that_waits_for_a_server_is_idle_only_once_stopped(spawn):
     with socket.create_server(("127.0.0.1", 0)) as server:
         root = spawn(WAITING_FOR_SERVER.format(port=server.getsockname()[1]))
-        assert _idle_looks(root) == 0
-        _stop_planner(root)
-        assert _idle_looks(root) == LOOKS
+        server.settimeout(30.0)
+        connection, _ = server.accept()
+        with connection:
+            assert _idle_looks(root) == 0
+            _stop_planner(root)
+            assert _becomes_idle(root)
 
 
 def test_a_tree_that_cannot_be_read_is_active():
