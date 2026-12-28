@@ -967,7 +967,7 @@ class PlannerEdgeNode(ArenaMixinNode):
             self._signal = action.signal
         if self._cmd_vel_pub is None:
             return
-        if not self._driving:
+        if not self._driving or ("goal_pose" in features and features["goal_pose"] is None):
             self._send(geometry_msgs.msg.Twist())
             return
         if action.action_type == "discrete":
