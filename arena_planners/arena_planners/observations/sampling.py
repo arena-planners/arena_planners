@@ -27,7 +27,7 @@ class SampleGrid:
             offset = stamp_ns - self._base - count * self._period
             low = max(self._low, offset - self._step)
             high = min(self._high, offset)
-            if count >= self._count and low < high + _EPS_NS:
+            if count >= self._count and low + _EPS_NS < high:
                 self._count, self._low, self._high = count, low, high
                 return
         self._base, self._count, self._low, self._high = stamp_ns, 0, -self._step, 0
