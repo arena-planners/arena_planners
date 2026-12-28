@@ -36,13 +36,13 @@ test = [
 
 [package.metadata]
 requires-dist = [
-    { name = "msgpack", specifier = ">=1.0" },
-    { name = "msgpack-numpy", specifier = ">=0.4.8" },
-    { name = "numpy" },
-    { name = "pytest", marker = "extra == 'test'", specifier = ">=7" },
-    { name = "pyyaml" },
-    { name = "pyzmq", specifier = ">=25" },
-    { name = "supervision", marker = "extra == 'perception'", specifier = ">=0.26" },
+    { name = "msgpack", specifier = ">=1.0,<2" },
+    { name = "msgpack-numpy", specifier = ">=0.4.8,<0.5" },
+    { name = "numpy", specifier = "<3" },
+    { name = "pytest", marker = "extra == 'test'", specifier = "~=9.2" },
+    { name = "pyyaml", specifier = "<7" },
+    { name = "pyzmq", specifier = ">=25,<28" },
+    { name = "supervision", marker = "extra == 'perception'", specifier = "~=0.34.1" },
     { name = "trackers", marker = "extra == 'perception'", specifier = "==2.7.1" },
 ]
 provides-extras = ["test", "perception"]
