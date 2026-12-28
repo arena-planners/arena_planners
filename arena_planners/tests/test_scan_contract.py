@@ -181,6 +181,19 @@ def test_a_slanted_wall_with_sparse_hits_has_no_holes():
     np.testing.assert_allclose(out, wall, rtol=0.06)
 
 
+def test_the_robots_own_parts_are_left_out_of_the_scan():
+    angle = -np.pi + np.deg2rad(0.5) * np.arange(720)
+    arc, behind = (np.deg2rad(150.0), np.deg2rad(160.0), 0.3), (angle > np.deg2rad(149.9)) & (angle < np.deg2rad(160.1))
+    ranges = np.full(720, 4.0, dtype=np.float32)
+    ranges[behind] = 0.31
+    args = (-np.pi, np.deg2rad(0.5), RANGE_MIN, RANGE_MAX, BEAMS)
+    np.testing.assert_allclose(canonical_scan(ranges, *args, own=[arc]), 4.0, rtol=0.01)
+    ranges[behind] = 1.0
+    shown = canonical_scan(ranges, *args, own=[arc])
+    np.testing.assert_array_equal(shown, canonical_scan(ranges, *args))
+    assert shown.min() == 1.0
+
+
 def test_degenerate_inputs():
     assert canonical_scan(np.array([]), 0.0, 0.1, RANGE_MIN, RANGE_MAX, BEAMS).size == 0
     out = canonical_scan(np.array([1.0]), 0.0, 0.0, RANGE_MIN, RANGE_MAX, BEAMS)

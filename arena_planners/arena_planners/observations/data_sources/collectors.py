@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any
 
 import arena_people_msgs.msg as arena_people_msgs
@@ -70,15 +71,22 @@ def _apply_normalize(arr: np.ndarray, mode: str | None) -> np.ndarray:
 
 
 class LaserScanCollector(Collector[sensor_msgs.LaserScan, LidarRanges]):
-    """The canonical scan at `canonical_beams` or the message's own count, `mount` applied unless in its base frame."""
+    """The canonical scan at `canonical_beams` or the message's count, `mount` applied unless in its base frame."""
 
     def __init__(
-        self, name: str, topic: str, canonical_beams: int | None = None, mount: dict | None = None, **kwargs
+        self,
+        name: str,
+        topic: str,
+        canonical_beams: int | None = None,
+        mount: dict | None = None,
+        own: Sequence[Sequence[float]] = (),
+        **kwargs,
     ) -> None:
         if canonical_beams is not None and (not isinstance(canonical_beams, int) or canonical_beams <= 0):
             raise ValueError(f"{name}: canonical_beams must be a positive int, got {canonical_beams!r}")
         self._canonical_beams = canonical_beams
         self._mount = mount
+        self._own = own
         super().__init__(name, topic, **kwargs)
 
     def _preprocess(self, msg: sensor_msgs.LaserScan) -> LidarRanges:
@@ -96,6 +104,7 @@ class LaserScanCollector(Collector[sensor_msgs.LaserScan, LidarRanges]):
             flipped=mount is not None and bool(mount["flipped"]),
             x=0.0 if mount is None else float(mount["x"]),
             y=0.0 if mount is None else float(mount["y"]),
+            own=self._own,
         )
 
 

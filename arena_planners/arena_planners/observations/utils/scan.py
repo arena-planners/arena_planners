@@ -2,14 +2,27 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import numpy as np
 from numpy.typing import ArrayLike
 
 _TAU = 2.0 * np.pi
+_OWN_MARGIN = 0.1  # m
+_OWN_EDGE = np.deg2rad(0.5)
 
 
 def _wrap(a: np.ndarray) -> np.ndarray:
     return (a + np.pi) % _TAU - np.pi
+
+
+def _own(r: np.ndarray, bearing: np.ndarray, arcs: Sequence[Sequence[float]]) -> np.ndarray:
+    """Per beam whether it ends on the robot itself, at or before the part an arc (from, to, distance) names."""
+    out = np.zeros(r.size, dtype=bool)
+    for start, stop, distance in arcs:
+        within = (bearing - start + _OWN_EDGE) % _TAU <= stop - start + 2.0 * _OWN_EDGE
+        out |= within & (r <= distance + _OWN_MARGIN)
+    return out
 
 
 def _joined(r: np.ndarray, hit: np.ndarray, step: float) -> np.ndarray:
@@ -33,17 +46,26 @@ def _arcs(start: np.ndarray, sweep: np.ndarray, beams: int) -> tuple[np.ndarray,
 
 
 def _from_center(
-    r: np.ndarray, theta: np.ndarray, step: float, range_min: float, range_max: float, beams: int, x: float, y: float
+    r: np.ndarray,
+    theta: np.ndarray,
+    step: float,
+    range_min: float,
+    range_max: float,
+    beams: int,
+    x: float,
+    y: float,
+    own: np.ndarray,
 ) -> np.ndarray:
-    """The nearest hit along each canonical ray of a scanner at `x`, `y`."""
-    hit = r < range_max
+    """The nearest hit along each canonical ray of a scanner at `x`, `y`, the beams in `own` left out."""
+    hit = (r < range_max) & ~own
+    miss = ~hit & ~own
     px, py = x + r * np.cos(theta), y + r * np.sin(theta)
     seen = np.where(hit, np.arctan2(py, px), theta)
     dist = np.where(hit, np.clip(np.hypot(px, py), range_min, range_max), range_max)
     after, sweep = np.roll(dist, -1), _wrap(np.roll(seen, -1) - seen)
     whole = r.size * step > _TAU - 1.5 * step
 
-    joined, free = _joined(r, hit, step), ~hit & ~np.roll(hit, -1)
+    joined, free = _joined(r, hit, step), miss & np.roll(miss, -1)
     if not whole:
         joined[-1] = free[-1] = False
     out = np.full(beams, np.inf)
@@ -54,7 +76,7 @@ def _from_center(
 
     _, ray, _ = _arcs(seen[free], sweep[free], beams)
     np.minimum.at(out, ray, range_max)
-    np.minimum.at(out, np.rint(theta[~hit] * beams / _TAU).astype(np.intp) % beams, range_max)
+    np.minimum.at(out, np.rint(theta[miss] * beams / _TAU).astype(np.intp) % beams, range_max)
     if not whole:
         turn = 1.0 if _wrap(theta[1] - theta[0]) > 0.0 else -1.0
         _, ray, _ = _arcs(seen[-1:], turn * np.mod(turn * (seen[:1] - seen[-1:]), _TAU), beams)
@@ -80,8 +102,9 @@ def canonical_scan(
     flipped: bool = False,
     x: float = 0.0,
     y: float = 0.0,
+    own: Sequence[Sequence[float]] = (),
 ) -> np.ndarray:
-    """Resample a LaserScan to the canonical layout around the center, the scanner at `x`, `y`, `yaw`."""
+    """Resample a LaserScan to the canonical layout around the center, the scanner at `x`, `y`, `yaw`, less `own`."""
     r = np.array(ranges, dtype=np.float32)
     n = r.size
     if n == 0:
@@ -93,9 +116,10 @@ def canonical_scan(
 
     bearing = angle_min + angle_increment * np.arange(n, dtype=np.float64)
     theta = _wrap(yaw - bearing if flipped else yaw + bearing)
-    if x or y:
+    blocked = _own(r, bearing, own)
+    if x or y or blocked.any():
         return _from_center(
-            r.astype(np.float64), theta, abs(angle_increment), range_min, range_max, beams, x, y
+            r.astype(np.float64), theta, abs(angle_increment), range_min, range_max, beams, x, y, blocked
         ).astype(np.float32)
     phi = _wrap((_TAU / beams) * np.arange(beams, dtype=np.float64))
     by_seen = np.argsort(theta, kind="stable")
