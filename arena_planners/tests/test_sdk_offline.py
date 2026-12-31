@@ -223,6 +223,9 @@ class TestHandleControl:
         assert keep_going is True
 
 
+PATIENCE_S = 60.0
+
+
 def _edge_sockets(tmp_path) -> dict:
     endpoints = {
         "ARENA_PLANNER_OBS_ENDPOINT": f"ipc://{tmp_path}/obs.sock",
@@ -569,6 +572,10 @@ def test_a_signal_during_a_step_ends_the_planner_cleanly(tmp_path, sig: signal.S
         [sys.executable, "-c", _SLOW_STEP_PLANNER, str(stepping)], stderr=subprocess.PIPE, text=True
     )
     try:
+        deadline = time.monotonic() + PATIENCE_S
+        while not edge["control"].poll(200):
+            assert planner.poll() is None, planner.stderr.read()
+            assert time.monotonic() < deadline
         edge["control"].send_frame(encode_frame(Init(protocol_version=PROTOCOL_VERSION)))
         assert isinstance(_recv(edge["ctrl_ack"]), InitAck)
         edge["control"].send_frame(encode_frame(Reset(episode_id="e1")))
