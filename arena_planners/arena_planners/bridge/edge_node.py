@@ -347,6 +347,7 @@ class PlannerEdgeNode(ArenaMixinNode):
         self._ticks: _Ticks | None = None
         self._resets: int = 0
         self.lost_inputs: frozenset[str] = frozenset()
+        self._given_up: frozenset[str] = frozenset()
         self.missed_inputs: dict[str, int] = {}
         self._aligned: bool = False
         self._turn = asyncio.Lock()  # held by a planner step and by a reset
@@ -743,6 +744,10 @@ class PlannerEdgeNode(ArenaMixinNode):
         assert self._obs_manager is not None
         start = self.event_loop.time()
         resets = self._resets
+        if returned := self._given_up - self._obs_manager.given_up():
+            self.get_logger().info(f"waiting again for the samples of {', '.join(sorted(returned))}")
+            self._given_up -= returned
+            self.lost_inputs -= returned
         while owed := self._obs_manager.owed(now_ns):
             waited = self.event_loop.time() - start
             if resets != self._resets:
@@ -752,9 +757,10 @@ class PlannerEdgeNode(ArenaMixinNode):
                 self.get_logger().warning(f"tick without its {names} sample", throttle_duration_sec=10.0)
                 for name in owed:
                     self.missed_inputs[name] = self.missed_inputs.get(name, 0) + 1
-                if dropped := self._obs_manager.miss(owed):
+                if dropped := self._obs_manager.miss(owed, now_ns):
                     self.get_logger().warning(f"no longer waiting for the samples of {', '.join(sorted(dropped))}")
-                    self.lost_inputs |= frozenset(dropped)
+                    self._given_up |= frozenset(dropped)
+                    self.lost_inputs |= self._given_up
                 return
             if waited >= _INPUT_GRACE_S and not any(owed.values()):
                 return
@@ -896,6 +902,7 @@ class PlannerEdgeNode(ArenaMixinNode):
             self._driving = True
             self._resets += 1
             self.lost_inputs = frozenset()
+            self._given_up = frozenset()
             self.missed_inputs = {}
             self._aligned = False
             t_after = self.sim_time

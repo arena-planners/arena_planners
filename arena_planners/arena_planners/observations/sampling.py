@@ -13,6 +13,7 @@ class SampleGrid:
         self._step = step_ns
         self._base: int | None = None
         self._count = 0
+        self._skipped = 0
         self._low = 0
         self._high = 0
 
@@ -28,16 +29,21 @@ class SampleGrid:
             low = max(self._low, offset - self._step)
             high = min(self._high, offset)
             if count >= self._count and low + _EPS_NS < high:
-                self._count, self._low, self._high = count, low, high
+                self._count, self._skipped, self._low, self._high = count, 0, low, high
                 return
-        self._base, self._count, self._low, self._high = stamp_ns, 0, -self._step, 0
+        self._base, self._count, self._skipped, self._low, self._high = stamp_ns, 0, 0, -self._step, 0
+
+    def skip(self, now_ns: int) -> None:
+        """Take the samples due up to `now_ns` as not coming, the next one is owed again."""
+        while self.owed(now_ns):
+            self._skipped += 1
 
     def owed(self, now_ns: int) -> bool | None:
         """Whether a sample after the last one is stamped up to `now_ns`, None when the stamps leave it open."""
         if self._base is None:
             return None
         now_ns = self._on_step(now_ns)
-        point = self._base + (self._count + 1) * self._period
+        point = self._base + (self._count + self._skipped + 1) * self._period
         if point + self._high <= now_ns + _EPS_NS:
             return True
         if point + self._low >= now_ns - _EPS_NS:
@@ -54,10 +60,16 @@ class SampleChain:
 
     def __init__(self, period_ns: int, step_ns: int) -> None:
         self._period = max(period_ns, step_ns)
+        self._stride = -(-self._period // step_ns) * step_ns
         self._last: int | None = None
 
     def observe(self, stamp_ns: int) -> None:
         self._last = stamp_ns
+
+    def skip(self, now_ns: int) -> None:
+        """Take the samples due up to `now_ns` as not coming, the next one is owed again."""
+        while self._last is not None and self.owed(now_ns):
+            self._last += self._stride
 
     def owed(self, now_ns: int) -> bool | None:
         """Whether a sample after the last one is stamped up to `now_ns`, None before the first."""

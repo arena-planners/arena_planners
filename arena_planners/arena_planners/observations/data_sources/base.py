@@ -81,6 +81,7 @@ class Collector(Generic[RosMessageType, ProcessedDataType], DataSource):  # noqa
         self._period_s = period_s if period_s is not None else self.period_s
         self._missed = 0
         self._absent = False
+        self._given_up = False
         self._refused = False
         self._lag_ns = round(lag_s * 1e9)
         self._grid: SampleGrid | SampleChain | None = None
@@ -119,6 +120,7 @@ class Collector(Generic[RosMessageType, ProcessedDataType], DataSource):  # noqa
             self._stale = False
             self._missed = 0
             self._absent = False
+            self._given_up = False
             self._timestamp = self._clock.now() if self._clock else None
             self.update_count += 1
 
@@ -129,6 +131,7 @@ class Collector(Generic[RosMessageType, ProcessedDataType], DataSource):  # noqa
                 self._grid.observe(stamp.sec * 10**9 + stamp.nanosec)
             self._refused = True
             self._missed = 0
+            self._given_up = False
 
     @property
     def stale(self) -> bool:
@@ -139,6 +142,8 @@ class Collector(Generic[RosMessageType, ProcessedDataType], DataSource):  # noqa
         with self._lock:
             self._stale = bool(value)
             self._refused = False
+            self._missed = 0
+            self._given_up = False
             if self._stale:
                 self._history.clear()
 
@@ -154,12 +159,16 @@ class Collector(Generic[RosMessageType, ProcessedDataType], DataSource):  # noqa
     def owed(self, now_ns: int) -> bool | None:
         """Whether the sample a tick at `now_ns` takes is still under way, None when unknown."""
         with self._lock:
+            if self._given_up:
+                return False
             if self._stale and not self._refused:
                 if self._unborn(now_ns):
                     return False
                 return (self._grid is not None or self.strict) and not self._absent
-            limit = now_ns - self._lag_ns - (1_000_000 if self.strict else 0)
-            return False if self._grid is None else self._grid.owed(limit)
+            return False if self._grid is None else self._grid.owed(self._limit(now_ns))
+
+    def _limit(self, now_ns: int) -> int:
+        return now_ns - self._lag_ns - (1_000_000 if self.strict else 0)
 
     def unborn(self, now_ns: int) -> bool:
         """Whether no sample came since the last reset and the next is not due by a tick at `now_ns`."""
@@ -172,29 +181,41 @@ class Collector(Generic[RosMessageType, ProcessedDataType], DataSource):  # noqa
 
     def beat_ns(self, now_ns: int, within_s: float) -> int | None:
         """The stamp of the sample a tick at `now_ns` takes, None for a source without a beat of up to `within_s`."""
-        if self.strict or self._grid is None or not self._period_s or self._period_s > within_s or self._stale:
+        if (
+            self.strict
+            or self._grid is None
+            or not self._period_s
+            or self._period_s > within_s
+            or self._stale
+            or self._given_up
+        ):
             return None
         with self._lock:
             return max((s[0] for s in self._history if s[0] <= now_ns - self._lag_ns), default=None)
 
     def beat(self, now_ns: int, within_s: float) -> tuple[int | None, bool | None] | None:
         """Newest sample stamp across resets and whether the next is due by `now_ns`, None past a `within_s` beat."""
-        if self.strict or self._grid is None or not self._period_s or self._period_s > within_s:
+        if self.strict or self._grid is None or not self._period_s or self._period_s > within_s or self._given_up:
             return None
         with self._lock:
             return None if self._last_ns is None else self._last_ns + self._lag_ns, self._grid.owed(
                 now_ns - self._lag_ns
             )
 
-    def miss(self) -> bool:
-        """Count a tick whose sample never came, True once the source is no longer waited for."""
+    @property
+    def given_up(self) -> bool:
+        """Whether the source missed `_MISSES` samples in a row and none came since."""
+        return self._given_up
+
+    def miss(self, now_ns: int) -> bool:
+        """Count the sample a tick at `now_ns` went without, True once the source is no longer waited for."""
         with self._lock:
             self._absent = self._stale
             self._missed += 1
-            if self._missed < _MISSES:
-                return False
-            self._grid = None
-            return True
+            if self._grid is not None:
+                self._grid.skip(self._limit(now_ns))
+            self._given_up = self._missed >= _MISSES
+            return self._given_up
 
     def select(self, now_ns: int) -> None:
         """Take the newest sample stamped up to `now_ns` less the lag, the latest one when none is."""

@@ -122,12 +122,16 @@ class Pipeline:
             None,
         )
 
-    def miss(self, names: Iterable[str]) -> list[str]:
-        """Note that the samples of `names` never came, the sources no longer waited for."""
+    def given_up(self) -> frozenset[str]:
+        """The sources no longer waited for until their next sample."""
+        return frozenset(s.name for s in self._sources() if isinstance(s, Collector) and s.given_up)
+
+    def miss(self, names: Iterable[str], now_ns: int) -> list[str]:
+        """Note that the samples of `names` for `now_ns` never came, the sources no longer waited for."""
         return [
             source.name
             for source in self._sources()
-            if source.name in names and isinstance(source, Collector) and source.miss()
+            if source.name in names and isinstance(source, Collector) and source.miss(now_ns)
         ]
 
     def collect(self, now_ns: int | None = None) -> dict[str, Any]:

@@ -9,13 +9,20 @@ pytest.importorskip("nav_msgs")
 
 from builtin_interfaces.msg import Time
 from geometry_msgs.msg import PoseStamped
-from nav_msgs.msg import Odometry, Path
+from nav_msgs.msg import OccupancyGrid, Odometry, Path
 from sensor_msgs.msg import LaserScan
 
-from arena_planners.observations.data_sources.collectors import LaserScanCollector, OdometryCollector, PathCollector
+from arena_planners.observations.data_sources.base import Collector
+from arena_planners.observations.data_sources.collectors import (
+    LaserScanCollector,
+    OccupancyGridCollector,
+    OdometryCollector,
+    PathCollector,
+)
 
 STEP_S = 0.0333
 STEP = round(STEP_S * 1e9)
+TICK = 50_000_000
 
 
 def _time(ns: int) -> Time:
@@ -76,7 +83,7 @@ def test_a_source_that_never_comes_after_a_reset_is_given_up_until_it_returns() 
     odometry.update(_odometry(5))
     odometry.stale = True
     assert odometry.owed(9 * STEP) is True
-    odometry.miss()
+    odometry.miss(9 * STEP)
     assert odometry.owed(9 * STEP) is False
     odometry.update(_odometry(9))
     assert odometry.owed(12 * STEP) is True
@@ -151,6 +158,71 @@ def test_a_source_silent_after_a_refusal_is_given_up() -> None:
     plan = PathCollector("global_plan", "plan", period_s=1.0, refusals="plan_refused")
     plan.follow_steps(STEP_S)
     plan.update(_path(10**9, 1.0))
-    assert [plan.miss() for _ in range(4)] == [False] * 4
+    assert [plan.miss(10**9 + STEP) for _ in range(4)] == [False] * 4
     plan.refused(_time(2 * 10**9))
-    assert [plan.miss() for _ in range(5)] == [False] * 4 + [True]
+    assert [plan.miss(s * 10**9 + STEP) for s in range(3, 8)] == [False] * 4 + [True]
+
+
+def _costmap(stamp_ns: int, cost: int) -> OccupancyGrid:
+    msg = OccupancyGrid()
+    msg.header.stamp = _time(stamp_ns)
+    msg.info.resolution, msg.info.width, msg.info.height = 1.0, 1, 1
+    msg.data = [cost]
+    return msg
+
+
+def _tick(source: Collector, now_ns: int) -> bool:
+    """One planner tick at `now_ns` that misses whatever it is owed, whether it waited."""
+    waited = source.owed(now_ns) is True
+    if waited:
+        source.miss(now_ns)
+    source.select(now_ns)
+    return waited
+
+
+def _costmap_source() -> OccupancyGridCollector:
+    costmap = OccupancyGridCollector("costmap", "plan_costmap", period_s=1.0, refusals="plan_refused")
+    costmap.follow_steps(STEP_S)
+    costmap.update(_costmap(10**9, 7))
+    return costmap
+
+
+def test_one_lost_costmap_is_waited_for_once_and_the_last_one_stays_in_force() -> None:
+    costmap = _costmap_source()
+    ticks = range(10**9 + TICK, 3 * 10**9 + TICK, TICK)
+    assert [t for t in ticks if _tick(costmap, t)] == [2 * 10**9 + TICK]
+    assert costmap.get_observation().data.tolist() == [[7]]
+    assert costmap.owed(3 * 10**9 + TICK) is True
+    costmap.update(_costmap(3 * 10**9, 8))
+    assert costmap.owed(3 * 10**9 + TICK) is False
+    assert not costmap.given_up
+
+
+def test_a_costmap_lost_five_times_in_a_row_is_given_up_until_its_next_sample() -> None:
+    costmap = _costmap_source()
+    missed = [t for t in range(10**9 + TICK, 9 * 10**9, TICK) if _tick(costmap, t)]
+    assert len(missed) == 5
+    assert 6 * 10**9 < missed[-1] < 6.3 * 10**9
+    assert costmap.given_up
+    assert costmap.owed(9 * 10**9) is False
+    costmap.update(_costmap(9 * 10**9, 8))
+    assert not costmap.given_up
+    assert costmap.owed(10 * 10**9 + TICK) is True
+
+
+def test_a_source_given_up_is_waited_for_again_after_a_reset() -> None:
+    costmap = _costmap_source()
+    for s in range(2, 7):
+        costmap.miss(s * 10**9 + TICK)
+    costmap.stale = True
+    assert not costmap.given_up
+    assert costmap.owed(7 * 10**9) is True
+
+
+def test_a_scan_that_stops_is_given_up_after_five_scans() -> None:
+    scan = LaserScanCollector("laser_scan", "scan", period_s=6 * STEP_S)
+    scan.follow_steps(STEP_S)
+    for steps in (6, 12):
+        scan.update(_scan(steps))
+    gone = next(steps for steps in range(13, 100) if _tick(scan, steps * STEP) and scan.given_up)
+    assert gone == 12 + 5 * 6
