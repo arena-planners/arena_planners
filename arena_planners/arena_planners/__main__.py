@@ -63,6 +63,8 @@ def cmd_fetch(args: argparse.Namespace) -> int:
         except weights.FetchError as exc:
             for dest, error in exc.failures:
                 print(f"{name}: {dest} not fetched: {error}", file=sys.stderr)
+            if script := weights.local_script(pdir):
+                print(f"{name}: to make its weights here instead of downloading them, run {script}", file=sys.stderr)
             rc = 1
         except setup_steps.SetupError as exc:
             print(f"{name}: setup failed: {exc}", file=sys.stderr)

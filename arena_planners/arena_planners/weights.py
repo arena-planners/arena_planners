@@ -152,6 +152,15 @@ def read(planner_dir: Path) -> list[Entry]:
     return entries
 
 
+def local_script(planner_dir: Path) -> Path | None:
+    """The script `planner.yaml` names under `weights_script`, which makes the weights on this machine."""
+    import yaml
+
+    path = planner_dir / "planner.yaml"
+    script = (yaml.safe_load(path.read_text()) or {}).get("weights_script") if path.is_file() else None
+    return planner_dir / script if script else None
+
+
 def missing(planner_dir: Path, cache: Path | None = None) -> list[str]:
     """Return the declared `dest` paths that are absent or hold another file than their `sha256`."""
     cache = cache_root() if cache is None else cache

@@ -48,6 +48,8 @@ Each subdirectory is a submodule (one planner). Required files:
 
   `arena feature planners add <name>` runs `python -m arena_planners fetch <name>` after checkout, which prints one line per file (dest, size, and `downloaded`, `verified` or `cached`). HF entries go through `hf_hub_download` into the HF cache. URL entries are streamed with urllib (`gs://b/p` as `https://storage.googleapis.com/b/p`) into a content cache at `$ARENA_WEIGHTS_CACHE`, else `arena-planners-weights/<sha256>` next to the HF hub cache. Each file's sha256 must match the manifest, otherwise the fetch fails naming both hashes and a bad URL download is removed. A `<sha256>.sha256-ok` marker in the content cache records a verified file, so later fetches skip re-hashing it (HF files get their marker under `hf/` there, keyed by blob path). `dest` is a symlink to the cached file, and a symlink pointing elsewhere is replaced. A `dest` whose content misses its `sha256` counts as missing in `check` and is replaced on the next fetch. Unknown keys, a missing `sha256`, or both `repo` and `url` in one entry fail the manifest. Missing `weights.yaml` is fine.
 
+  `weights_script: <path-in-planner-dir>` in `planner.yaml` names a script that makes the same files without the download. A failed fetch prints its path, nothing runs it by itself.
+
 - **`planner.yaml` > `setup`** (optional): steps beyond cloning, weights and the planner venv, for example a second venv or a converted checkpoint.
 
   ```yaml

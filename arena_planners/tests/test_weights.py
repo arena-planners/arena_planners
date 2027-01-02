@@ -157,6 +157,16 @@ def test_a_failed_entry_leaves_the_others_fetched_and_named(tmp_path: Path, serv
     assert str(err.value).startswith("a.pt: ")
 
 
+@pytest.mark.parametrize(
+    ("manifest", "script"),
+    [(None, None), ("action_type: discrete\n", None), ("weights_script: server/make.sh\n", "server/make.sh")],
+)
+def test_local_script_is_the_one_the_planner_names(tmp_path: Path, manifest: str | None, script: str | None):
+    if manifest is not None:
+        (tmp_path / "planner.yaml").write_text(manifest)
+    assert weights.local_script(tmp_path) == (tmp_path / script if script else None)
+
+
 def test_correct_symlink_is_left_alone(served):
     pdir, cache, _, _ = served
     list(weights.fetch(pdir, cache))
