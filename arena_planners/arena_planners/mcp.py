@@ -10,7 +10,7 @@ from typing import Annotated
 from arena_mcp.core import JOBS, Domain, Job, ToolError, cli
 from pydantic import Field
 
-from arena_planners import goal, registry, resolver, weights
+from arena_planners import goal, registry, resolver, setup_steps, weights
 
 
 def _unlocatable() -> str | None:
@@ -69,6 +69,15 @@ def _weights_presence(pdir: Path) -> dict[str, object] | None:
     }
 
 
+def _setup_state(pdir: Path) -> dict[str, object] | None:
+    try:
+        steps = [step.name for step in setup_steps.read(pdir)]
+        gaps = setup_steps.missing(pdir)
+    except (setup_steps.SetupError, OSError) as exc:
+        return {"error": str(exc)}
+    return {"steps": steps, "missing": gaps} if steps else None
+
+
 def _entry(
     root: Path, name: str, paths: dict[str, list[str]], status: dict[str, str], kinds: dict[str, str], local: set[str]
 ) -> dict[str, object]:
@@ -90,6 +99,7 @@ def _entry(
     except (resolver.ResolverError, OSError, ValueError) as exc:
         entry["manifest_error"] = str(exc)
     entry["weights"] = _weights_presence(pdir)
+    entry["setup"] = _setup_state(pdir)
     return entry
 
 
@@ -216,7 +226,7 @@ def planners_check() -> dict[str, object]:
 
 @domain.tool(destructive=True, open_world=True)
 async def planners_add(name: str) -> dict[str, object]:
-    """Job running `arena feature planners add <name>`: clone its submodules, fetch its weights, then deps and build."""
+    """Job running `arena feature planners add <name>`: clone its submodules, fetch its weights, set it up, build."""
     return await _verb("add", name)
 
 
@@ -239,13 +249,15 @@ async def planners_rm(
 
 @domain.tool(destructive=True, open_world=True)
 async def planners_fetch_weights(name: str) -> dict[str, object]:
-    """Job running `python -m arena_planners fetch <name>`: download, sha256-verify and link its weights."""
+    """Job running `python -m arena_planners fetch <name>`: download, verify and link its weights, then set it up."""
     root = _root()
     _known(root, name)
     pdir = registry.planner_dir(name, root)
 
     def result(_job: Job) -> dict[str, object]:
-        return {"planner": name, "weights": _weights_presence(pdir) if pdir is not None else None}
+        if pdir is None:
+            return {"planner": name, "weights": None, "setup": None}
+        return {"planner": name, "weights": _weights_presence(pdir), "setup": _setup_state(pdir)}
 
     job = await JOBS.start_process(
         "planners",

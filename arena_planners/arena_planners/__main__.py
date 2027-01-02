@@ -1,4 +1,4 @@
-"""`python -m arena_planners`: planner registry + weights operations (ls / fetch / check)."""
+"""`python -m arena_planners`: planner registry, weights and setup operations (ls / fetch / check)."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import argparse
 import sys
 from pathlib import Path
 
-from arena_planners import registry, weights
+from arena_planners import registry, setup_steps, weights
 
 
 def cmd_ls(args: argparse.Namespace) -> int:
@@ -53,14 +53,19 @@ def cmd_fetch(args: argparse.Namespace) -> int:
             rc = 1
             continue
         try:
+            setup_steps.check_room(pdir)
             if not weights.read(pdir):
-                print(f"{name}: no weights")
-                continue
+                print(f"{name}: no weights", flush=True)
             for item in weights.fetch(pdir):
                 print(f"{name}: {item.dest} {_size(item.size)} {item.status}", flush=True)
+            for step, action in setup_steps.run(pdir):
+                print(f"{name}: setup {step} {action}", flush=True)
         except weights.FetchError as exc:
             for dest, error in exc.failures:
                 print(f"{name}: {dest} not fetched: {error}", file=sys.stderr)
+            rc = 1
+        except setup_steps.SetupError as exc:
+            print(f"{name}: setup failed: {exc}", file=sys.stderr)
             rc = 1
         except Exception as exc:
             print(f"{name}: download failed: {exc}", file=sys.stderr)
@@ -77,10 +82,10 @@ def cmd_check(args: argparse.Namespace) -> int:
                 print(f"[ ] {name}: not registered")
             continue
         try:
-            gaps = weights.missing(pdir)
-        except weights.ManifestError as exc:
+            gaps = weights.missing(pdir) + [f"setup {step}" for step in setup_steps.missing(pdir)]
+        except (weights.ManifestError, setup_steps.SetupError) as exc:
             rc = 1
-            print(f"[ ] {name}: bad weights.yaml: {exc}", file=sys.stderr)
+            print(f"[ ] {name}: bad manifest: {exc}", file=sys.stderr)
             continue
         if gaps:
             rc = 1
@@ -93,13 +98,15 @@ def cmd_check(args: argparse.Namespace) -> int:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(prog="arena_planners", description="planner registry + weights")
+    ap = argparse.ArgumentParser(prog="arena_planners", description="planner registry, weights and setup")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("ls", help="list planners and their checkout status")
-    p_fetch = sub.add_parser("fetch", help="download, verify (sha256) and link declared weights")
+    p_fetch = sub.add_parser(
+        "fetch", help="download, verify (sha256) and link declared weights, then run the declared setup steps"
+    )
     p_fetch.add_argument("names", nargs="*")
     p_fetch.add_argument("--all", action="store_true", help="every registered planner")
-    p_check = sub.add_parser("check", help="report declared weights missing on disk")
+    p_check = sub.add_parser("check", help="report declared weights and setup results missing on disk")
     p_check.add_argument("names", nargs="*")
     p_check.add_argument("--all", action="store_true")
     p_check.add_argument("-q", "--quiet", action="store_true")

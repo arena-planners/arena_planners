@@ -47,3 +47,17 @@ Each subdirectory is a submodule (one planner). Required files:
   ```
 
   `arena feature planners add <name>` runs `python -m arena_planners fetch <name>` after checkout, which prints one line per file (dest, size, and `downloaded`, `verified` or `cached`). HF entries go through `hf_hub_download` into the HF cache. URL entries are streamed with urllib (`gs://b/p` as `https://storage.googleapis.com/b/p`) into a content cache at `$ARENA_WEIGHTS_CACHE`, else `arena-planners-weights/<sha256>` next to the HF hub cache. Each file's sha256 must match the manifest, otherwise the fetch fails naming both hashes and a bad URL download is removed. A `<sha256>.sha256-ok` marker in the content cache records a verified file, so later fetches skip re-hashing it (HF files get their marker under `hf/` there, keyed by blob path). `dest` is a symlink to the cached file, and a symlink pointing elsewhere is replaced. A `dest` whose content misses its `sha256` counts as missing in `check` and is replaced on the next fetch. Unknown keys, a missing `sha256`, or both `repo` and `url` in one entry fail the manifest. Missing `weights.yaml` is fine.
+
+- **`planner.yaml` > `setup`** (optional): steps beyond cloning, weights and the planner venv, for example a second venv or a converted checkpoint.
+
+  ```yaml
+  setup:
+    - name: server                  # result linked at setup/server in the planner dir
+      run: server/venv.sh           # executable, writes its result to the directory $SETUP_OUT
+      inputs: [server/uv.lock]      # files or dirs, with the script they key the result
+      venv: true                    # a relocatable venv, kept with the planner venvs
+      disk_gb: 12                   # free disk and memory checked before the download and the step
+      memory_gb: 4
+  ```
+
+  `python -m arena_planners fetch <name>` runs them in order after the weights. A result is built under a lock into a temporary directory and moved into place once the script exits 0, so an interrupted step runs again and a finished one is only checked. A step runs at nice 19 and is the first process the kernel ends when memory runs out. Free swap counts as memory, with a line that says so when a step will need it. Venvs lie in the workspace's venv store, other results in `setup/` of the weights cache, shared by forks and by every workspace on that data dir. Unused venvs go with `arena build` after a day, other results only with `arena feature planners rm` once no planner of this workspace links them and no other workspace is recorded as a user.
